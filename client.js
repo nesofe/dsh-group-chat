@@ -226,9 +226,20 @@ window.__ModuleLoader__.load({
       const idBase = React.useId()
       const windowId = `${idBase}-window`
 
+      React.useEffect(() => {
+        console.debug('[dsh-group-chat] mounted', String(sessionId))
+        return () => console.debug('[dsh-group-chat] unmounted', String(sessionId))
+      }, [sessionId])
+
+      const lastStateRef = React.useRef('')
       const load = React.useCallback(async () => {
         try {
           const next = await fetchState(sessionId)
+          const encoded = JSON.stringify(next)
+          if (encoded !== lastStateRef.current) {
+            lastStateRef.current = encoded
+            console.debug('[dsh-group-chat] state', encoded)
+          }
           setData(next)
           setError(undefined)
           return next
