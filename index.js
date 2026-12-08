@@ -15,14 +15,19 @@
  * registration, `agent.inject`/`followup`, `ctx.subagents`, exact Fetch routes)
  * is plain data and builtins only.
  *
- * The room is plugin-owned state: the Session log stays the durable source of
- * truth for the conversation itself, while chat messages live in this store for
- * the lifetime of the Host process (see README.md).
+ * The room is plugin-owned state persisted as a per-root JSON sidecar under
+ * `$DSH_HOME/plugin-data/dsh-group-chat/rooms` (or `~/.dsh`). The in-process
+ * store stays authoritative: the file is loaded lazily on first access and
+ * written back with a debounce. The Session log remains the durable source of
+ * truth for the conversation itself (see README.md).
  *
  * @module @local/dsh-group-chat
  */
 
 import { randomUUID } from 'node:crypto'
+import { mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
+import { homedir } from 'node:os'
+import { join } from 'node:path'
 
 export const name = 'dsh-group-chat'
 
@@ -34,6 +39,10 @@ const SEND_PATH = '/api/session-chat.send'
 const MAX_TEXT = 8000
 const DEFAULT_READ = 50
 const DEFAULT_MAX_MESSAGES = 500
+
+/** The sidecar payload schema version, plus the debounce after the last append. */
+const ROOM_FILE_VERSION = 1
+const SAVE_DEBOUNCE_MS = 250
 
 const ROOT_GUIDANCE = [
   'You share a group chat with the subagents of your session.',
@@ -118,15 +127,93 @@ export function apply(ctx, config = {}) {
     config.notifyRoot === 'followup' || config.notifyRoot === 'off' ? config.notifyRoot : 'inject'
   const maxMessages = positiveInteger(config.maxMessages, DEFAULT_MAX_MESSAGES)
 
-  /** rootSessionId -> messages, oldest first. */
+  const dshHome = process.env.DSH_HOME ?? join(homedir(), '.dsh')
+  const roomsDir = join(dshHome, 'plugin-data', 'dsh-group-chat', 'rooms')
+
+  /** rootSessionId -> messages, oldest first. The process copy is authoritative. */
   const rooms = new Map()
+  /** rootSessionId -> pending debounce timer. */
+  const roomTimers = new Map()
+  /** rootSessionId -> a write is owed for this room. */
+  const dirtyRooms = new Set()
   let serial = 0
 
-  /** The live (mutable) message list of one root room. */
+  /** Absolute sidecar path of one root room. */
+  function roomFileOf(rootId) {
+    return join(roomsDir, `${encodeURIComponent(rootId)}.json`)
+  }
+
+  /** One stored message must be a plain object with the durable fields present. */
+  function isValidStoredMessage(message) {
+    return message !== null && typeof message === 'object' && !Array.isArray(message)
+      && typeof message.id === 'string' && message.id.length > 0
+      && typeof message.time === 'number' && Number.isFinite(message.time)
+      && typeof message.from === 'string'
+      && typeof message.fromName === 'string'
+      && typeof message.text === 'string'
+      && (message.to === undefined || message.to === null || typeof message.to === 'string')
+      && (message.toName === undefined || typeof message.toName === 'string')
+      && (message.delivery === undefined || typeof message.delivery === 'string')
+  }
+
+  function isValidRoomPayload(payload) {
+    return payload !== null && typeof payload === 'object' && !Array.isArray(payload)
+      && payload.version === ROOM_FILE_VERSION
+      && typeof payload.savedAt === 'number' && Number.isFinite(payload.savedAt)
+      && Array.isArray(payload.messages)
+      && payload.messages.every(isValidStoredMessage)
+  }
+
+  /** Move an unreadable room aside so the plugin starts from an empty room. */
+  function quarantineRoom(file) {
+    const target = `${file}.corrupt-${Date.now()}`
+    try {
+      renameSync(file, target)
+    } catch (error) {
+      console.error(`[dsh-group-chat] cannot quarantine room ${file}: ${reasonOf(error)}`)
+    }
+  }
+
+  /** Load one room; unreadable or malformed state becomes an empty room. */
+  function loadRoom(rootId) {
+    const file = roomFileOf(rootId)
+    let raw
+    try {
+      raw = readFileSync(file, 'utf8')
+    } catch (error) {
+      if (error?.code !== 'ENOENT') {
+        console.error(`[dsh-group-chat] cannot read room ${file}: ${reasonOf(error)}`)
+        quarantineRoom(file)
+      }
+      return []
+    }
+    try {
+      const payload = JSON.parse(raw)
+      if (!isValidRoomPayload(payload)) throw new Error('invalid room file structure')
+      return payload.messages.slice(-maxMessages).map((message) => ({
+        id: message.id,
+        time: message.time,
+        from: message.from,
+        fromName: message.fromName,
+        text: message.text,
+        to: message.to ?? null,
+        toName: message.toName,
+        // The Host restarted (or crashed) before the delivery result was known;
+        // a pending marker would otherwise stick forever.
+        delivery: message.delivery === 'pending' ? 'recorded' : (message.delivery ?? 'recorded'),
+      }))
+    } catch (error) {
+      console.error(`[dsh-group-chat] ignoring corrupt room ${file}: ${reasonOf(error)}`)
+      quarantineRoom(file)
+      return []
+    }
+  }
+
+  /** The live (mutable) message list of one root room, loaded on first access. */
   function roomOf(rootId) {
     let room = rooms.get(rootId)
     if (room === undefined) {
-      room = []
+      room = loadRoom(rootId)
       rooms.set(rootId, room)
     }
     return room
@@ -146,8 +233,53 @@ export function apply(ctx, config = {}) {
     }
     room.push(message)
     if (room.length > maxMessages) room.splice(0, room.length - maxMessages)
+    markDirty(rootId)
     return message
   }
+
+  /** Persist one room now; a write failure may never affect chat behavior. */
+  function writeRoom(rootId) {
+    dirtyRooms.delete(rootId)
+    const room = rooms.get(rootId)
+    if (room === undefined) return
+    const file = roomFileOf(rootId)
+    const temp = `${file}.${randomUUID()}.tmp`
+    try {
+      mkdirSync(roomsDir, { recursive: true, mode: 0o700 })
+      writeFileSync(temp, JSON.stringify({
+        version: ROOM_FILE_VERSION,
+        savedAt: Date.now(),
+        messages: room.slice(-maxMessages),
+      }), { encoding: 'utf8', mode: 0o600 })
+      renameSync(temp, file)
+    } catch (error) {
+      console.error(`[dsh-group-chat] cannot persist room ${rootId}: ${reasonOf(error)}`)
+      try {
+        unlinkSync(temp)
+      } catch {
+        // The temp file was never created (or is already gone); nothing to clean.
+      }
+    }
+  }
+
+  /** Coalesce appends into one write 250 ms after the last one. */
+  function markDirty(rootId) {
+    dirtyRooms.add(rootId)
+    if (roomTimers.has(rootId)) return
+    roomTimers.set(rootId, setTimeout(() => {
+      roomTimers.delete(rootId)
+      writeRoom(rootId)
+    }, SAVE_DEBOUNCE_MS))
+  }
+
+  /** Write every owed room synchronously, for plugin disposal. */
+  function flushRooms() {
+    for (const timer of roomTimers.values()) clearTimeout(timer)
+    roomTimers.clear()
+    for (const rootId of [...dirtyRooms]) writeRoom(rootId)
+  }
+
+  ctx.effect(() => () => flushRooms(), 'dsh-group-chat: flush rooms')
 
   /** A plain copy safe to serialize to the browser. */
   function publicMessage(message) {

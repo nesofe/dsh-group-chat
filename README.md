@@ -71,12 +71,20 @@ Set these on the `dsh-group-chat` row of the profile patch:
 
 ## Limitations
 
-- The room aggregation lives in Host memory: restarting the Host clears the
-  window, the delivery states, and any text that was never delivered, while the
-  Sessions themselves resume normally. A delivered chat message is also recorded
-  in the recipient's Session log as an ordinary user message
-  (`source.kind: 'agent-message'`), so the recipient's own history keeps it; the
-  room does not replay those messages after a restart. Nothing leaves the Host.
+- The room is persisted as one JSON sidecar per root Session under
+  `$DSH_HOME/plugin-data/dsh-group-chat/rooms/` (default `~/.dsh`), loaded
+  lazily and written atomically with a 250 ms debounce (a hard crash can lose
+  the last debounce window). A delivered chat message is also recorded in the
+  recipient's Session log as an ordinary user message
+  (`source.kind: 'agent-message'`), so the recipient's own history keeps it
+  independently of the sidecar. Delivery states that were `pending` when the
+  Host stopped are shown as `recorded`; `failed` and `recorded` are kept.
+- A Host restart keeps the room history, but the window only comes back after a
+  page refresh: after a reconnect the client plugin does not re-mount itself (a
+  DSH behavior outside this plugin).
+- An unreadable or corrupt room file is moved aside as `.corrupt-<ts>` and the
+  room starts empty; the plugin never fails a chat because the sidecar is bad.
+  The plugin itself performs no network I/O.
 - The built-in `send_message` tool is not mirrored into this room: only
   `chat_post`, `chat_send`, and the window composer write into it.
 - The window exists only while the root Session is loaded. Sending from the
@@ -92,8 +100,8 @@ Set these on the `dsh-group-chat` row of the profile patch:
 Run these against a Host with this plugin linked; `npm test` only covers the
 Host-side pure logic, not the real agent loop.
 
-1. Restart the Host and open a root Session: the chat button appears (child
-   Sessions never show it) and the window opens to an empty state.
+1. Open a fresh root Session: the chat button appears (child Sessions never show
+   it) and the window opens to an empty state.
 2. Spawn two subagents; let one `chat_post`: the message appears in the window
    and the badge counts it. With the default `notifyRoot: inject`, the root is
    not woken, only given context at its next step.
@@ -110,7 +118,10 @@ Host-side pure logic, not the real agent loop.
    is written to any room.
 8. Set `maxMessages: 3` on the plugin row, send five messages: only the newest
    three are shown, with their delivery states.
-9. Restart the Host: the window is empty again, while each Session resumes with
-   the chat-delivered messages in its own history.
-10. Check two root Sessions do not see each other's rooms, a narrow viewport
+9. Restart the Host: the chat window disappears (the client plugin does not
+   re-mount on reconnect) while the subagents keep working.
+10. Refresh the page: the window comes back and the previous history is still
+    there. A message that was still `pending` before the restart now shows
+    "未送达，仅记录" / "recorded only"; `failed` and `recorded` are unchanged.
+11. Check two root Sessions do not see each other's rooms, a narrow viewport
     still fits the window, and Escape closes it and returns focus to the button.

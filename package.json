@@ -1,6 +1,6 @@
 {
   "name": "@local/dsh-group-chat",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "private": true,
   "description": "A group-chat window between one root Session and its subagent tree: children can post, only the root sees every message, and root messages must name one target.",
   "type": "module",

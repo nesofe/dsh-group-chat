@@ -12,10 +12,36 @@
  *
  * Run with `npm test` (Node >= 20; verified on 22.23.5).
  */
-import test from 'node:test'
+import test, { after } from 'node:test'
 import assert from 'node:assert/strict'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 
 import { apply } from '../index.js'
+
+/** Every harness gets an isolated DSH_HOME under this disposable root. */
+const TEST_ROOT = mkdtempSync(join(tmpdir(), 'dsh-group-chat-test-'))
+const harnesses = []
+let homeSeq = 0
+
+function roomDirOf(home) {
+  return join(home, 'plugin-data', 'dsh-group-chat', 'rooms')
+}
+
+function roomFileOf(home, rootId) {
+  return join(roomDirOf(home), `${encodeURIComponent(rootId)}.json`)
+}
+
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms))
+}
+
+after(() => {
+  for (const harness of harnesses) harness.dispose()
+  delete process.env.DSH_HOME
+  rmSync(TEST_ROOT, { recursive: true, force: true })
+})
 
 /** One Session header stub, shaped like `@deepseek-ai/dsh-session`'s. */
 function session(id, origin, parentSession) {
@@ -32,10 +58,17 @@ function session(id, origin, parentSession) {
 /**
  * Build a fresh plugin instance over one fake subagent tree.
  *
- * `rootOfOverride` simulates `ctx.subagents.rootOf` throwing (no live runtime
- * owner); `sendMessageImpl` simulates the target inbox rejecting a message.
+ * Each harness receives its own `DSH_HOME`, so room sidecars from one test can
+ * never leak into another; `home` lets a test reuse a previous harness slot to
+ * simulate a Host restart. `rootOfOverride` simulates `ctx.subagents.rootOf`
+ * throwing (no live runtime owner); `sendMessageImpl` simulates the target
+ * inbox rejecting a message.
  */
-function makeHarness({ maxMessages, notifyRoot, rootOfOverride, sendMessageImpl } = {}) {
+function makeHarness({ maxMessages, notifyRoot, rootOfOverride, sendMessageImpl, home } = {}) {
+  const dshHome = home ?? join(TEST_ROOT, `home-${++homeSeq}`)
+  mkdirSync(dshHome, { recursive: true })
+  process.env.DSH_HOME = dshHome
+  const disposers = []
   const tools = new Map()
   const routes = new Map()
   const sections = []
@@ -146,6 +179,11 @@ function makeHarness({ maxMessages, notifyRoot, rootOfOverride, sendMessageImpl 
         },
       })
     },
+    effect(execute) {
+      const dispose = execute()
+      if (typeof dispose === 'function') disposers.push(dispose)
+      return { dispose: async () => {} }
+    },
   }
 
   apply(ctx, { maxMessages, notifyRoot })
@@ -182,10 +220,26 @@ function makeHarness({ maxMessages, notifyRoot, rootOfOverride, sendMessageImpl 
     return tools.get('chat_read').def.execute(args, { agent, signal: new AbortController().signal })
   }
 
-  return {
-    tools, routes, sections, sessions, agents, inbox, sends,
-    state, post, sendRaw, read, root1, root2,
+  let disposed = false
+  function dispose() {
+    if (disposed) return
+    disposed = true
+    while (disposers.length > 0) {
+      const disposer = disposers.pop()
+      try {
+        disposer()
+      } catch (error) {
+        console.error('[test harness] disposer failed:', error)
+      }
+    }
   }
+
+  const harness = {
+    tools, routes, sections, sessions, agents, inbox, sends,
+    state, post, sendRaw, read, root1, root2, home: dshHome, dispose,
+  }
+  harnesses.push(harness)
+  return harness
 }
 
 test('tool exposure: chat_post only for subagent contexts', () => {
@@ -542,4 +596,149 @@ test('anchor boundary: orphan chat_post fails closed, a loaded root session stay
   assert.equal(result.delivered, false)
   assert.deepEqual((await loaded.state('root-1')).body.messages.map((m) => [m.text, m.delivery]),
     [['kept', 'recorded']])
+})
+
+test('persistence: appends reach disk and a new apply loads the same room', async () => {
+  const first = makeHarness()
+  await first.tools.get('chat_post').def.execute(
+    { message: 'persisted' },
+    { agent: first.agents.get('child-1'), signal: new AbortController().signal },
+  )
+  const file = roomFileOf(first.home, 'root-1')
+  await sleep(400)
+  assert.equal(existsSync(file), true)
+
+  const payload = JSON.parse(readFileSync(file, 'utf8'))
+  assert.equal(payload.version, 1)
+  assert.equal(typeof payload.savedAt, 'number')
+  assert.deepEqual(payload.messages.map((m) => [m.text, m.delivery]), [['persisted', 'delivered']])
+  assert.equal(statSync(file).mode & 0o777, 0o600)
+  assert.equal(statSync(roomDirOf(first.home)).mode & 0o777, 0o700)
+
+  const second = makeHarness({ home: first.home })
+  const state = await second.state('root-1')
+  assert.deepEqual(state.body.messages.map((m) => [m.text, m.delivery]), [['persisted', 'delivered']])
+  assert.deepEqual((await second.read(second.agents.get('child-1'))).map((m) => m.text), ['persisted'])
+})
+
+test('persistence: corrupt or structurally invalid files are quarantined without throwing', async () => {
+  const h = makeHarness()
+  const dir = roomDirOf(h.home)
+  mkdirSync(dir, { recursive: true, mode: 0o700 })
+  writeFileSync(roomFileOf(h.home, 'root-1'), '{not json', 'utf8')
+  writeFileSync(
+    roomFileOf(h.home, 'root-2'),
+    JSON.stringify({ version: 1, savedAt: 1, messages: [{ id: 1 }] }),
+    'utf8',
+  )
+
+  const originalError = console.error
+  const logged = []
+  console.error = (...args) => { logged.push(args.map(String).join(' ')) }
+  let first
+  let second
+  try {
+    first = await h.state('root-1')
+    second = await h.state('root-2')
+  } finally {
+    console.error = originalError
+  }
+  assert.equal(first.status, 200)
+  assert.deepEqual(first.body.messages, [])
+  assert.deepEqual(second.body.messages, [])
+  assert.equal(logged.some((line) => line.includes('corrupt room')), true)
+  const quarantined = readdirSync(dir).filter((name) => name.includes('.corrupt-'))
+  assert.equal(quarantined.length, 2)
+
+  // A bad file never fails chat: the next append starts and persists a fresh room.
+  await h.tools.get('chat_post').def.execute(
+    { message: 'after corrupt' },
+    { agent: h.agents.get('child-1'), signal: new AbortController().signal },
+  )
+  await sleep(400)
+  const payload = JSON.parse(readFileSync(roomFileOf(h.home, 'root-1'), 'utf8'))
+  assert.deepEqual(payload.messages.map((m) => m.text), ['after corrupt'])
+})
+
+test('persistence: loading normalizes pending to recorded and preserves failed', async () => {
+  const h = makeHarness()
+  const dir = roomDirOf(h.home)
+  mkdirSync(dir, { recursive: true, mode: 0o700 })
+  const message = (id, text, delivery) => ({
+    id, time: Number(id.slice(1)), from: 'child-1', fromName: 'worker',
+    text, to: 'root-1', toName: 'lead', delivery,
+  })
+  writeFileSync(roomFileOf(h.home, 'root-1'), JSON.stringify({
+    version: 1,
+    savedAt: 1,
+    messages: [
+      message('m1', 'pending one', 'pending'),
+      message('m2', 'failed one', 'failed'),
+      message('m3', 'recorded one', 'recorded'),
+      message('m4', 'delivered one', 'delivered'),
+    ],
+  }), 'utf8')
+
+  const state = await h.state('root-1')
+  assert.deepEqual(state.body.messages.map((m) => [m.text, m.delivery]), [
+    ['pending one', 'recorded'],
+    ['failed one', 'failed'],
+    ['recorded one', 'recorded'],
+    ['delivered one', 'delivered'],
+  ])
+})
+
+test('persistence: maxMessages truncates the room on load', async () => {
+  const home = join(TEST_ROOT, 'seed-max')
+  mkdirSync(roomDirOf(home), { recursive: true, mode: 0o700 })
+  const message = (id, text) => ({
+    id, time: Number(id.slice(1)), from: 'child-1', fromName: 'worker',
+    text, to: 'root-1', toName: 'lead', delivery: 'recorded',
+  })
+  writeFileSync(roomFileOf(home, 'root-1'), JSON.stringify({
+    version: 1,
+    savedAt: 1,
+    messages: [message('m1', 'one'), message('m2', 'two'), message('m3', 'three'), message('m4', 'four')],
+  }), 'utf8')
+
+  const h = makeHarness({ home, maxMessages: 2 })
+  const state = await h.state('root-1')
+  assert.deepEqual(state.body.messages.map((m) => m.text), ['three', 'four'])
+})
+
+test('persistence: a write failure only logs and leaves the room usable', async () => {
+  const h = makeHarness()
+  const dir = roomDirOf(h.home)
+  mkdirSync(dir, { recursive: true, mode: 0o700 })
+  chmodSync(dir, 0o500)
+  const originalError = console.error
+  const errors = []
+  console.error = (...args) => { errors.push(args.map(String).join(' ')) }
+  try {
+    const result = await h.tools.get('chat_post').def.execute(
+      { message: 'still works' },
+      { agent: h.agents.get('child-1'), signal: new AbortController().signal },
+    )
+    assert.equal(result.delivered, true)
+    assert.deepEqual((await h.state('root-1')).body.messages.map((m) => m.text), ['still works'])
+    await sleep(400)
+    assert.equal(existsSync(roomFileOf(h.home, 'root-1')), false)
+    assert.equal(errors.some((line) => line.includes('cannot persist room')), true)
+  } finally {
+    console.error = originalError
+    chmodSync(dir, 0o700)
+  }
+})
+
+test('persistence: disposal flushes a pending debounce immediately', async () => {
+  const h = makeHarness()
+  await h.tools.get('chat_post').def.execute(
+    { message: 'flushed' },
+    { agent: h.agents.get('child-1'), signal: new AbortController().signal },
+  )
+  h.dispose()
+  const file = roomFileOf(h.home, 'root-1')
+  assert.equal(existsSync(file), true)
+  const payload = JSON.parse(readFileSync(file, 'utf8'))
+  assert.deepEqual(payload.messages.map((m) => m.text), ['flushed'])
 })
