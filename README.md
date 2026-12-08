@@ -7,13 +7,14 @@ it created.
 
 | Who | Sends with | Sees |
 | --- | --- | --- |
-| Root agent | `chat_send({ agent, message })` — one named subagent, never broadcast | every message |
-| Human watching the root session | the chat window's composer, with a target selector | every message |
-| Subagent | `chat_post({ message })` | only messages addressed to it, plus its own posts |
+| Root agent | `chat_send({ agent, message })` — one named member, never broadcast | every directed message |
+| Human watching the root session | the chat window's composer, with a target selector | every directed message |
+| Subagent | `chat_send({ agent, message })` to the root, a sibling, or a descendant; `chat_post({ message })` to the root | only messages addressed to it, plus its own |
 
-Every send from the root side must name exactly one subagent. There is no
-broadcast path in the tool set or in the window, and a child's post is never
-delivered to another child.
+Any two members of the tree can talk directly, one named target at a time.
+There is no broadcast path in the tools or in the window: every message names
+exactly one recipient, and a message between two subagents is never delivered to
+a third.
 
 ## Where to find it
 
@@ -28,21 +29,28 @@ Each root-sent bubble carries its delivery state: "待送达" while the child
 acknowledges, "未送达，仅记录" when neither the root nor the target was loaded,
 and "发送失败" when the inbox rejected it.
 
-Child Sessions have no window: when the root addresses a child, the message
-arrives in that child's conversation as a normal wake-up message. Every
-chat-delivered message carries one directive: reply with `chat_post({ message })`
-so the answer lands in the window, because a normal turn answer stays inside the
-child's own session. The human's window messages are labelled as coming from the
-human operator, not from the root agent.
+Child Sessions have no window: a chat message arrives in the recipient's
+conversation as a normal wake-up message. Every chat-delivered message carries a
+reply directive, because a normal turn answer stays inside the recipient's own
+session:
+
+- a message from the human window or from the root asks for `chat_post({ message })`,
+  so the answer lands in the root's window;
+- a message between two subagents asks for `chat_send({ agent, message })` back to
+  the sender; `chat_post` would go to the root instead.
+
+The human's window messages are labelled as coming from the human operator, not
+from the root agent.
 
 ## Model-facing tools
 
-- `chat_post({ message })` — child → root room. Only available to subagents.
-  By default the root receives the message as injected context at its next step
-  without being woken; with `notifyRoot: followup` it also wakes.
-- `chat_send({ agent, message })` — root → one named subagent, resolved through
-  the subagent tree (`reviewer`, `reviewer/checker`, or a Session id). Only
-  available to the root.
+- `chat_post({ message })` — a subagent's shortcut to the root room. By default
+  the root receives it as injected context at its next step without being woken;
+  with `notifyRoot: followup` it also wakes.
+- `chat_send({ agent, message })` — every member → exactly one named member,
+  resolved through the subagent tree (`lead`, `reviewer`, `reviewer/checker`, or a
+  Session id). A message to the root is injected by default; a message to a
+  subagent wakes it when idle.
 - `chat_read({ limit? })` — reads the room from the caller's point of view. The
   root sees everything; a child sees only what was addressed to it.
 

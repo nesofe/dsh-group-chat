@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "Subagent group chat",
-    "description": "A WeChat-style group chat between one root Session and its subagent tree. Subagents post with chat_post; only the root agent and the human watching the root session see every child message, and children never see each other. The root replies with chat_send to one named subagent — there is no broadcast. Open the window from the chat button in the root Session header; it is present in every root Session and opens to an empty state until subagents post. Messages stay in Host memory and clear when the Host restarts; a subagent can read only the messages addressed to it with chat_read."
+    "description": "A WeChat-style directed chat between one root Session and its subagent tree. Any two members can message each other, one named recipient at a time: chat_send for a specific member, chat_post for the root window; there is no broadcast. Only the root agent and the human watching the root session see every directed message, while a subagent sees only the messages addressed to it. Open the window from the chat button in the root Session header; it is present in every root Session and opens to an empty state until subagents post. Messages stay in Host memory and clear when the Host restarts."
   }
 }

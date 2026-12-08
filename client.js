@@ -162,9 +162,12 @@ window.__ModuleLoader__.load({
       return body
     }
 
-    function MessageRow({ message, t }) {
-      const mine = message.to !== undefined && message.to !== null
-      const who = mine
+    function MessageRow({ message, t, rootId }) {
+      const directed = message.to !== undefined && message.to !== null
+      // Only the human's and the root agent's messages sit on the right; a
+      // message between two subagents is a left-side "A → B" bubble.
+      const mine = directed && (message.from === 'human' || message.from === rootId)
+      const who = directed
         ? `${message.from === 'human' ? t('you') : message.fromName} → ${message.toName ?? message.to}`
         : message.fromName
       return h(
@@ -337,7 +340,8 @@ window.__ModuleLoader__.load({
       if (data === null || data.isRoot !== true) return null
 
       const unread = messages.filter(
-        (message) => message.to === undefined && message.from !== 'human' && message.time > lastSeen,
+        (message) =>
+          message.from !== 'human' && message.from !== data.rootId && message.time > lastSeen,
       ).length
       const running = children.some((child) => child.activity === 'running')
       const triggerLabel = unread > 0 ? t('openAriaWithUnread', { count: unread }) : t('openAria')
@@ -390,7 +394,7 @@ window.__ModuleLoader__.load({
           { className: 'scs-list', ref: listRef },
           messages.length === 0
             ? h('div', { className: 'scs-empty' }, t('empty'))
-            : messages.map((message) => h(MessageRow, { key: message.id, message, t })),
+            : messages.map((message) => h(MessageRow, { key: message.id, message, t, rootId })),
         ),
         h(
           'div',

@@ -37,34 +37,39 @@ const DEFAULT_MAX_MESSAGES = 500
 
 const ROOT_GUIDANCE = [
   'You share a group chat with the subagents of your session.',
-  '`chat_send({ agent, message })` delivers one message to exactly one subagent you name; the chat never broadcasts, so a message without a target is impossible.',
-  '`chat_read({ limit? })` lists the messages your subagents posted; by default they also arrive as context at your next step.',
-  "Subagents cannot see each other's chat messages, only the messages you address to them.",
+  '`chat_send({ agent, message })` delivers one message to exactly one member you name (`reviewer`, `reviewer/checker`, or `lead`); the chat never broadcasts, so a message without a target is impossible.',
+  'Subagents may message each other directly, also one named target at a time. You can read every directed message with `chat_read({ limit? })`, and their posts reach you as context at your next step.',
+  'Other subtrees and unrelated Sessions never receive these messages; only the members of your tree do.',
 ].join('\n')
 
 const CHILD_GUIDANCE = [
-  'You can post a message into the group chat of your root agent with `chat_post({ message })`.',
-  'Only the root agent sees it (and the human operator of the root session); other subagents never receive it.',
-  '`chat_read({ limit? })` lists the messages addressed to you. Do not use the chat to report your task result: return that as your normal answer.',
+  'You are a member of a directed group chat: you can message any other member of your tree, one at a time.',
+  '`chat_send({ agent, message })` messages one member by name (`lead` for the root, a sibling such as `reviewer`, or a descendant). It never broadcasts.',
+  '`chat_post({ message })` is the shortcut that posts into the root agent\'s chat window; only the root agent and the human operator see it.',
+  '`chat_read({ limit? })` lists the messages addressed to you plus your own. Messages between other members are not visible to you.',
+  'Do not use the chat to report your task result: return that as your normal answer.',
 ].join('\n')
 
-/** The hint attached to every message the root's window delivers to a child. */
+/** The hint attached to every message the chat delivers to a member. */
 const CHAT_MARK = '[group chat]'
 
 /**
- * Appended to every chat-delivered message. Without it a subagent answers in
- * its own turn and the human watching the window sees nothing, because only
- * `chat_post` writes into the room.
+ * Appended to every chat-delivered message. Without it the recipient answers in
+ * its own turn and nothing reaches the chat window, because only chat tools write
+ * into the room.
+ * @param text - the sender's message.
+ * @param kind - `human` (window), `root` (from the root agent), or `peer` (another subagent).
+ * @param senderName - the tree name of a peer sender, used for the reply target.
  */
-const REPLAY_HINT =
-  'Reply with `chat_post({ message })` so the answer appears in the group chat window; a normal turn answer stays inside your own session.'
-
-/** Name the sender the child should perceive for a chat-delivered message. */
-function chatDeliveryText(text, fromHuman) {
-  const origin = fromHuman
-    ? 'The human operator sent this through the root session group-chat window.'
-    : 'This message came through the group chat.'
-  return `${text}\n\n${CHAT_MARK} ${origin} ${REPLAY_HINT}`
+function chatDeliveryText(text, kind, senderName) {
+  if (kind === 'peer') {
+    return `${text}\n\n${CHAT_MARK} ${senderName} sent this through the group chat. Reply with chat_send({ agent: ${JSON.stringify(senderName)}, message }) so the answer reaches it; chat_post would go to the root instead.`
+  }
+  const origin =
+    kind === 'human'
+      ? 'The human operator sent this through the root session group-chat window.'
+      : 'The root agent sent this through the group chat.'
+  return `${text}\n\n${CHAT_MARK} ${origin} Reply with chat_post({ message }) so the answer appears in the group chat window; a normal turn answer stays inside your own session.`
 }
 
 /** One JSON response in the shape the browser route handlers use. */
@@ -109,7 +114,7 @@ function positiveInteger(value, fallback) {
  * @param config - deployment configuration (`notifyRoot`, `maxMessages`).
  */
 export function apply(ctx, config = {}) {
-  const notifyRoot =
+  const notifyRootMode =
     config.notifyRoot === 'followup' || config.notifyRoot === 'off' ? config.notifyRoot : 'inject'
   const maxMessages = positiveInteger(config.maxMessages, DEFAULT_MAX_MESSAGES)
 
@@ -261,12 +266,12 @@ export function apply(ctx, config = {}) {
   }
 
   /**
-   * Deliver one root-authored message to exactly one child: through the live
-   * root when it exists, otherwise directly to a live target as a last resort.
+   * Deliver one message from the human's window to exactly one child: through
+   * the live root when it exists, otherwise directly to a live target.
    * @returns whether the child's inbox accepted the message.
    */
   async function deliverFromRoot(rootId, targetId, text, signal) {
-    const content = [{ type: 'text', text: chatDeliveryText(text, true) }]
+    const content = [{ type: 'text', text: chatDeliveryText(text, 'human') }]
     const root = ctx.agents.get(rootId)
     if (root !== undefined) {
       await ctx.subagents.sendMessage(root, targetId, content, { signal })
@@ -284,6 +289,27 @@ export function apply(ctx, config = {}) {
     return true
   }
 
+  /**
+   * Notify the root agent of a message addressed to it: injected context by
+   * default so child chatter does not start unsolicited root turns.
+   * @returns whether the message reached the root's inbox.
+   */
+  function notifyRoot(root, senderSessionId, senderName, text) {
+    if (root === undefined) return false
+    const notice = userMessage(
+      [{ type: 'text', text: `${CHAT_MARK} ${senderName} → lead: ${text}` }],
+      { kind: 'agent-message', form: 'relay', senderSessionId },
+    )
+    try {
+      if (notifyRootMode === 'followup') root.followup(notice)
+      else if (notifyRootMode === 'inject') root.inject(notice)
+      else return false
+      return true
+    } catch {
+      return false
+    }
+  }
+
   // ---------------------------------------------------------------------------
   // Model-facing tools. Definitions are plain records because a linked local
   // bundle cannot import the Harness helper packages; every model-facing
@@ -293,14 +319,14 @@ export function apply(ctx, config = {}) {
   const chatPost = {
     name: 'chat_post',
     description:
-      'Post a message into the group chat of your root agent. Only the root agent (and the human operator of the root session) sees it; other subagents never receive it. Use it to report progress, ask the root a question, or raise a concern; report your task result through your normal answer instead.',
+      "Post a message into the root agent's group-chat window. It is addressed to the root (the human operator sees it too), never broadcast, and other subagents never receive it. To reach a sibling or any other member, use chat_send with that member's name. Report your task result through your normal answer instead.",
     parameters: {
       type: 'object',
       additionalProperties: false,
       properties: {
         message: {
           type: 'string',
-          description: 'The message to post. Keep it concise; the root reads it out of band.',
+          description: 'The message to post to the root. Keep it concise; the root reads it out of band.',
         },
       },
       required: ['message'],
@@ -312,14 +338,14 @@ export function apply(ctx, config = {}) {
         additionalProperties: false,
         properties: {
           messageId: { type: 'string' },
-          rootNotified: { type: 'boolean' },
+          delivered: { type: 'boolean' },
         },
-        required: ['messageId', 'rootNotified'],
+        required: ['messageId', 'delivered'],
       },
       render: (_args, value) => [
         {
           type: 'text',
-          text: `message posted to the root chat window (${value.messageId})${value.rootNotified ? '' : '; the root agent was not notified'}`,
+          text: `message posted to the root chat window (${value.messageId})${value.delivered ? '' : '; recorded, the root agent was not notified'}`,
         },
       ],
     },
@@ -335,36 +361,23 @@ export function apply(ctx, config = {}) {
           'chat_post is for subagents. As the root agent, use chat_send({ agent, message }) with one explicit target: the chat has no broadcast.',
         )
       }
+      const notified = notifyRoot(root, agent.id, self, text)
       const message = appendMessage(rootId, {
         from: agent.id,
         fromName: self,
-        to: null,
+        to: rootId,
+        toName: 'lead',
         text,
-        delivery: 'delivered',
+        delivery: notified ? 'delivered' : 'recorded',
       })
-      let rootNotified = false
-      if (root !== undefined && notifyRoot !== 'off') {
-        const notice = userMessage([{ type: 'text', text: `${CHAT_MARK} ${self} posted: ${text}` }], {
-          kind: 'agent-message',
-          form: 'relay',
-          senderSessionId: agent.id,
-        })
-        try {
-          if (notifyRoot === 'followup') root.followup(notice)
-          else root.inject(notice)
-          rootNotified = true
-        } catch {
-          rootNotified = false
-        }
-      }
-      return { messageId: message.id, rootNotified }
+      return { messageId: message.id, delivered: notified }
     },
   }
 
   const chatSend = {
     name: 'chat_send',
     description:
-      'Send one message from the group chat to exactly one subagent you name. The chat never broadcasts: a message without an explicit target is impossible. A working subagent receives it at its next step; an idle one starts a turn with it. The message also appears in your chat window.',
+      'Message exactly one other member of your session tree: the root (`lead`), a sibling, or a descendant. The chat never broadcasts, so a message without a named target is impossible. A working member receives it at its next step; an idle one starts a turn with it. Every directed message is recorded in the root session\'s chat window.',
     parameters: {
       type: 'object',
       additionalProperties: false,
@@ -372,11 +385,11 @@ export function apply(ctx, config = {}) {
         agent: {
           type: 'string',
           description:
-            'The name of one subagent in your tree, as shown by list_agents (for example `reviewer` or `reviewer/checker`).',
+            'The name of exactly one member of your tree, as shown by list_agents: `lead`, a sibling such as `reviewer`, or a descendant such as `reviewer/checker`. Never a list or a group name.',
         },
         message: {
           type: 'string',
-          description: 'The message to deliver to that subagent.',
+          description: 'The message to deliver to that member.',
         },
       },
       required: ['agent', 'message'],
@@ -389,10 +402,16 @@ export function apply(ctx, config = {}) {
         properties: {
           messageId: { type: 'string' },
           target: { type: 'string' },
+          delivered: { type: 'boolean' },
         },
-        required: ['messageId', 'target'],
+        required: ['messageId', 'target', 'delivered'],
       },
-      render: (_args, value) => [{ type: 'text', text: `chat message delivered to ${value.target}` }],
+      render: (_args, value) => [
+        {
+          type: 'text',
+          text: `chat message delivered to ${value.target}${value.delivered ? '' : ' (recorded only)'}`,
+        },
+      ],
     },
     async execute(args, exec) {
       const agent = exec.agent
@@ -401,31 +420,39 @@ export function apply(ctx, config = {}) {
       if (text.length === 0) throw new Error('invalid chat message: `message` must be a non-empty string')
       if (text.length > MAX_TEXT) throw new Error(`invalid chat message: at most ${MAX_TEXT} characters`)
       if (typeof args.agent !== 'string' || args.agent.trim().length === 0) {
-        throw new Error('invalid chat target: `agent` must be one subagent name')
+        throw new Error('invalid chat target: `agent` must name exactly one member')
       }
-      const { rootId, self, parent } = membersOf(agent)
-      if (parent !== undefined) {
-        throw new Error('chat_send is for the root agent. As a subagent, use chat_post({ message }).')
-      }
+      const { root, rootId, self } = membersOf(agent)
       const targetId = await ctx.subagents.resolveName(agent, args.agent, exec.signal)
-      const children = await listChildren(rootId, exec.signal)
-      const target = children.find((child) => child.id === targetId)
-      if (target === undefined) {
-        throw new Error(`chat target ${JSON.stringify(args.agent)} is not a subagent of this session`)
+      if (targetId === agent.id) throw new Error('chat_send cannot target the sender itself')
+      const isLead = targetId === rootId
+      let targetName = 'lead'
+      if (!isLead) {
+        const members = await listChildren(rootId, exec.signal)
+        const target = members.find((member) => member.id === targetId)
+        if (target === undefined) {
+          throw new Error(`chat target ${JSON.stringify(args.agent)} is not a member of this session tree`)
+        }
+        targetName = target.name
       }
       const message = appendMessage(rootId, {
         from: agent.id,
         fromName: self,
-        to: target.id,
-        toName: target.name,
+        to: targetId,
+        toName: targetName,
         text,
         delivery: 'pending',
       })
       try {
+        if (isLead) {
+          const delivered = notifyRoot(root, agent.id, self, text)
+          message.delivery = delivered ? 'delivered' : 'recorded'
+          return { messageId: message.id, target: 'lead', delivered }
+        }
         await ctx.subagents.sendMessage(
           agent,
-          target.id,
-          [{ type: 'text', text: chatDeliveryText(text, false) }],
+          targetId,
+          [{ type: 'text', text: chatDeliveryText(text, 'peer', self) }],
           { signal: exec.signal },
         )
         message.delivery = 'delivered'
@@ -433,7 +460,7 @@ export function apply(ctx, config = {}) {
         message.delivery = 'failed'
         throw new Error(`chat message was recorded but delivery failed: ${reasonOf(error)}`)
       }
-      return { messageId: message.id, target: target.name }
+      return { messageId: message.id, target: targetName, delivered: true }
     },
   }
 
@@ -500,14 +527,12 @@ export function apply(ctx, config = {}) {
     },
   }
 
-  /** A tool is available only to the side of the tree that can use it. */
-  const onRoot = (context) =>
-    context?.agent !== undefined && !isSubagentSession(context.agent.session)
+  /** chat_post is the root-window shortcut, so only a subagent gets it. */
   const onChild = (context) =>
     context?.agent !== undefined && isSubagentSession(context.agent.session)
 
   ctx.tools.register(chatPost, { when: onChild })
-  ctx.tools.register(chatSend, { when: onRoot })
+  ctx.tools.register(chatSend)
   ctx.tools.register(chatRead)
 
   ctx.systemPrompt.section({
