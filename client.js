@@ -261,8 +261,12 @@ window.__ModuleLoader__.load({
         }
       }, [load])
 
-      const children = data?.children ?? []
-      const messages = data?.messages ?? []
+      const children = Array.isArray(data?.children)
+        ? data.children.filter((child) => child !== null && typeof child === 'object' && typeof child.id === 'string')
+        : []
+      const messages = Array.isArray(data?.messages)
+        ? data.messages.filter((message) => message !== null && typeof message === 'object' && typeof message.id === 'string')
+        : []
       const newest = messages.length === 0 ? 0 : messages[messages.length - 1].time
 
       React.useEffect(() => {
@@ -472,6 +476,38 @@ window.__ModuleLoader__.load({
       )
     }
 
+    /** Keep the slot entry alive when a render error occurs, and surface the error. */
+    class ChatBoundary extends React.Component {
+      constructor(props) {
+        super(props)
+        this.state = { failed: false }
+        this.retry = this.retry.bind(this)
+      }
+
+      static getDerivedStateFromError() {
+        return { failed: true }
+      }
+
+      componentDidCatch(error, info) {
+        console.error('[dsh-group-chat] render failed:', error, info && info.componentStack)
+      }
+
+      retry() {
+        this.setState({ failed: false })
+      }
+
+      render() {
+        if (this.state.failed) {
+          return h(
+            'button',
+            { type: 'button', className: 'scs-trigger', onClick: this.retry },
+            '群聊（重试）',
+          )
+        }
+        return this.props.children
+      }
+    }
+
     /** Keyed by Session, so a session switch remounts instead of painting stale data. */
     function ChatAction(props) {
       const t =
@@ -480,11 +516,11 @@ window.__ModuleLoader__.load({
           : typeof props.chatText === 'function'
             ? props.chatText
             : fallbackT
-      return h(ChatSession, {
+      return h(ChatBoundary, null, h(ChatSession, {
         key: String(props.sessionId),
         sessionId: props.sessionId,
         t,
-      })
+      }))
     }
 
     return {
