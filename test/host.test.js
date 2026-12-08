@@ -1,0 +1,545 @@
+/**
+ * Host-side tests for `@local/dsh-group-chat`.
+ *
+ * The plugin imports no Harness packages, so the whole Host half is drivable
+ * from plain Node: `apply()` receives a stub context that records the tool
+ * definitions and the two exact Fetch routes, and the tests call the real
+ * `execute`/`fetch` functions. No test framework, no dependency, no Host.
+ *
+ * What this cannot prove (see README "Manual smoke"): real inbox wake
+ * semantics, cold subagent resume, browser slot rendering, and that the live
+ * subagent service really uses Session ids as Agent ids.
+ *
+ * Run with `npm test` (Node >= 20; verified on 22.23.5).
+ */
+import test from 'node:test'
+import assert from 'node:assert/strict'
+
+import { apply } from '../index.js'
+
+/** One Session header stub, shaped like `@deepseek-ai/dsh-session`'s. */
+function session(id, origin, parentSession) {
+  return {
+    id,
+    header: {
+      id,
+      ...(origin === undefined ? {} : { origin }),
+      ...(parentSession === undefined ? {} : { parentSession }),
+    },
+  }
+}
+
+/**
+ * Build a fresh plugin instance over one fake subagent tree.
+ *
+ * `rootOfOverride` simulates `ctx.subagents.rootOf` throwing (no live runtime
+ * owner); `sendMessageImpl` simulates the target inbox rejecting a message.
+ */
+function makeHarness({ maxMessages, notifyRoot, rootOfOverride, sendMessageImpl } = {}) {
+  const tools = new Map()
+  const routes = new Map()
+  const sections = []
+  const sessions = new Map()
+  const agents = new Map()
+  const inbox = []
+  const sends = []
+
+  const root1 = session('root-1')
+  const root2 = session('root-2')
+  const child1 = session('child-1', 'subagent', 'root-1')
+  const child2 = session('child-2', 'subagent', 'root-1')
+  const child4 = session('child-4', 'subagent', 'root-1')
+  const child5 = session('child-5', 'subagent', 'child-1')
+  const child3 = session('child-3', 'subagent', 'root-2')
+  for (const s of [root1, root2, child1, child2, child3, child4, child5]) sessions.set(s.id, s)
+
+  for (const s of [root1, root2, child1, child2, child3, child4, child5]) {
+    agents.set(s.id, {
+      id: s.id,
+      session: s,
+      status: s.id.startsWith('child') ? 'running' : 'idle',
+      inject: (m) => inbox.push({ to: s.id, mode: 'inject', m }),
+      followup: (m) => inbox.push({ to: s.id, mode: 'followup', m }),
+    })
+  }
+
+  const names = new Map([
+    ['root-1', { self: 'lead' }],
+    ['root-2', { self: 'lead' }],
+    ['child-1', { self: 'worker', parent: 'lead' }],
+    ['child-2', { self: 'tester', parent: 'lead' }],
+    ['child-3', { self: 'worker', parent: 'lead' }],
+    ['child-4', { self: 'silent', parent: 'lead' }],
+    ['child-5', { self: 'worker/helper', parent: 'worker' }],
+  ])
+  const paths = new Map([
+    ['lead', 'root-1'],
+    ['worker', 'child-1'],
+    ['tester', 'child-2'],
+    ['silent', 'child-4'],
+    ['once', 'child-1x'],
+    ['worker/helper', 'child-5'],
+  ])
+  const descendants = new Map([
+    ['root-1', [
+      { kind: 'child', id: 'child-1', mode: 'continuable', path: 'worker', depth: 1 },
+      { kind: 'child', id: 'child-2', mode: 'continuable', path: 'tester', depth: 1 },
+      { kind: 'child', id: 'child-4', mode: 'continuable', path: 'silent', depth: 1 },
+      { kind: 'child', id: 'child-5', mode: 'continuable', path: 'worker/helper', depth: 2 },
+      { kind: 'child', id: 'child-1x', mode: 'one-shot', path: 'once', depth: 1 },
+    ]],
+    ['root-2', [{ kind: 'child', id: 'child-3', mode: 'continuable', path: 'worker', depth: 1 }]],
+  ])
+
+  const resolveRoot = (agent) => {
+    let current = agent
+    const seen = new Set()
+    while (current.session.header.origin === 'subagent') {
+      if (seen.has(current.id)) throw new Error('cyclic ancestry')
+      seen.add(current.id)
+      const parent = agents.get(current.session.header.parentSession)
+      if (parent === undefined) throw new Error('agent has no active runtime owner')
+      current = parent
+    }
+    return current
+  }
+
+  const ctx = {
+    tools: { register(def, opts) { tools.set(def.name, { def, opts }) } },
+    systemPrompt: { getSectionOrder: () => 1, section: (s) => sections.push(s) },
+    sessions: { get: (id) => sessions.get(id) },
+    agents: { get: (id) => agents.get(id) },
+    subagents: {
+      rootOf(agent) {
+        if (rootOfOverride !== undefined) return rootOfOverride(agent, agents)
+        return resolveRoot(agent)
+      },
+      namesOf(agent) {
+        const n = names.get(agent.id)
+        if (n === undefined) throw new Error('agent has no active runtime owner')
+        return n
+      },
+      async resolveName(agent, name) {
+        if (name === 'lead') return resolveRoot(agent).id
+        if (paths.has(name)) return paths.get(name)
+        return name // single tokens may be Session ids; membership is checked later
+      },
+      async listDescendants(rootId) {
+        return descendants.get(rootId) ?? []
+      },
+      async sendMessage(sender, targetId, content) {
+        sends.push({ sender: sender.id, targetId, content })
+        if (sendMessageImpl !== undefined) return sendMessageImpl(sender, targetId, content)
+        return 'inbox-1'
+      },
+    },
+    inject(_deps, cb) {
+      cb({
+        effect: (fn) => fn(),
+        connection: {
+          fetch: {
+            register(route) {
+              routes.set(route.path, route)
+              return async () => {}
+            },
+          },
+        },
+      })
+    },
+  }
+
+  apply(ctx, { maxMessages, notifyRoot })
+
+  const stateRoute = routes.get('/api/session-chat.state')
+  const sendRoute = routes.get('/api/session-chat.send')
+
+  async function state(id) {
+    const response = await stateRoute.fetch(
+      new Request(`http://x/api/session-chat.state?sessionId=${encodeURIComponent(id)}`),
+    )
+    return { status: response.status, body: await response.json() }
+  }
+
+  async function post(body) {
+    const response = await sendRoute.fetch(new Request('http://x/api/session-chat.send', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(body),
+    }))
+    return { status: response.status, body: await response.json() }
+  }
+
+  async function sendRaw(body) {
+    const response = await sendRoute.fetch(new Request('http://x/api/session-chat.send', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body,
+    }))
+    return { status: response.status, body: await response.json() }
+  }
+
+  async function read(agent, args = {}) {
+    return tools.get('chat_read').def.execute(args, { agent, signal: new AbortController().signal })
+  }
+
+  return {
+    tools, routes, sections, sessions, agents, inbox, sends,
+    state, post, sendRaw, read, root1, root2,
+  }
+}
+
+test('tool exposure: chat_post only for subagent contexts', () => {
+  const h = makeHarness()
+  const when = h.tools.get('chat_post').opts.when
+  assert.equal(when({ agent: h.agents.get('root-1') }), false)
+  assert.equal(when({ agent: h.agents.get('child-1') }), true)
+  assert.equal(when({ agent: h.agents.get('child-5') }), true) // grandchild
+  assert.equal(h.tools.get('chat_send').opts, undefined)
+  assert.equal(h.tools.get('chat_read').opts, undefined)
+})
+
+test('child chat_post records into the root room and injects the root', async () => {
+  const h = makeHarness()
+  const result = await h.tools.get('chat_post').def.execute(
+    { message: 'hello root' },
+    { agent: h.agents.get('child-1'), signal: new AbortController().signal },
+  )
+  assert.equal(result.delivered, true)
+  assert.equal(h.inbox.length, 1)
+  assert.equal(h.inbox[0].to, 'root-1')
+  assert.equal(h.inbox[0].mode, 'inject')
+  assert.match(h.inbox[0].m.content[0].text, /\[group chat\] worker → lead: hello root/)
+  const s = await h.state('root-1')
+  assert.equal(s.body.isRoot, true)
+  assert.equal(s.body.messages.length, 1)
+  assert.deepEqual(
+    {
+      fromName: s.body.messages[0].fromName,
+      toName: s.body.messages[0].toName,
+      text: s.body.messages[0].text,
+      delivery: s.body.messages[0].delivery,
+    },
+    { fromName: 'worker', toName: 'lead', text: 'hello root', delivery: 'delivered' },
+  )
+})
+
+test('root chat_post is rejected: the shortcut belongs to subagents', async () => {
+  const h = makeHarness()
+  await assert.rejects(
+    h.tools.get('chat_post').def.execute(
+      { message: 'nope' },
+      { agent: h.agents.get('root-1'), signal: new AbortController().signal },
+    ),
+    /chat_post is for subagents/,
+  )
+  assert.deepEqual((await h.state('root-1')).body.messages, [])
+})
+
+test('chat_read projection drops the delivery marker; state keeps it', async () => {
+  const h = makeHarness()
+  await h.tools.get('chat_post').def.execute(
+    { message: 'projected' },
+    { agent: h.agents.get('child-1'), signal: new AbortController().signal },
+  )
+  const childView = await h.read(h.agents.get('child-1'))
+  assert.equal(childView.length, 1)
+  assert.equal('delivery' in childView[0], false)
+  assert.equal((await h.state('root-1')).body.messages[0].delivery, 'delivered')
+})
+
+test('visibility: root sees every directed message; a child sees only its own and addressed ones', async () => {
+  const h = makeHarness()
+  const sig = new AbortController().signal
+  const child1 = h.agents.get('child-1')
+  const child2 = h.agents.get('child-2')
+  const child4 = h.agents.get('child-4')
+  const child5 = h.agents.get('child-5')
+
+  await h.tools.get('chat_post').def.execute({ message: 'from worker' }, { agent: child1, signal: sig })
+  await h.tools.get('chat_post').def.execute({ message: 'from tester' }, { agent: child2, signal: sig })
+  await h.tools.get('chat_send').def.execute({ agent: 'tester', message: 'peer A to B' }, { agent: child1, signal: sig })
+  await h.tools.get('chat_post').def.execute({ message: 'from grandchild' }, { agent: child5, signal: sig })
+
+  assert.deepEqual((await h.read(h.agents.get('root-1'))).map((m) => m.text),
+    ['from worker', 'from tester', 'peer A to B', 'from grandchild'])
+  assert.deepEqual((await h.read(child1)).map((m) => m.text),
+    ['from worker', 'peer A to B'])
+  assert.deepEqual((await h.read(child2)).map((m) => m.text),
+    ['from tester', 'peer A to B'])
+  assert.deepEqual((await h.read(child4)).map((m) => m.text), [])
+  // Two levels down: the grandchild cannot see its parent's peer message.
+  assert.deepEqual((await h.read(child5)).map((m) => m.text), ['from grandchild'])
+})
+
+test('child -> lead injects the root without calling subagents.sendMessage', async () => {
+  const h = makeHarness()
+  const child = h.agents.get('child-1')
+  const result = await h.tools.get('chat_send').def.execute(
+    { agent: 'lead', message: 'question' },
+    { agent: child, signal: new AbortController().signal },
+  )
+  assert.equal(result.target, 'lead')
+  assert.equal(result.delivered, true)
+  assert.equal(h.sends.length, 0)
+  assert.equal(h.inbox[0].mode, 'inject')
+  assert.deepEqual((await h.read(child)).map((m) => [m.fromName, m.toName]),
+    [['worker', 'lead']])
+})
+
+test('child -> sibling goes through subagents.sendMessage and the root sees it', async () => {
+  const h = makeHarness()
+  const child = h.agents.get('child-1')
+  const result = await h.tools.get('chat_send').def.execute(
+    { agent: 'tester', message: 'need input' },
+    { agent: child, signal: new AbortController().signal },
+  )
+  assert.equal(result.target, 'tester')
+  assert.equal(h.sends.length, 1)
+  assert.deepEqual(
+    { sender: h.sends[0].sender, targetId: h.sends[0].targetId },
+    { sender: 'child-1', targetId: 'child-2' },
+  )
+  assert.match(h.sends[0].content[0].text, /Reply with chat_send\(\{ agent: "worker", message \}\)/)
+  assert.deepEqual((await h.read(h.agents.get('root-1'))).map((m) => [m.fromName, m.toName]),
+    [['worker', 'tester']])
+})
+
+test('delivery text snapshots: human, root, and peer each carry their own reply directive', async () => {
+  const h = makeHarness()
+
+  // Human window -> child: labelled as the human operator, reply with chat_post.
+  assert.equal((await h.post({ sessionId: 'root-1', targetId: 'child-2', text: 'from window' })).status, 200)
+  assert.match(h.sends[0].content[0].text, /The human operator sent this through the root session group-chat window\./)
+  assert.match(h.sends[0].content[0].text, /Reply with chat_post\(\{ message \}\)/)
+
+  // Root agent -> child: still chat_post per README (the 'root' branch).
+  await h.tools.get('chat_send').def.execute(
+    { agent: 'worker', message: 'from root' },
+    { agent: h.agents.get('root-1'), signal: new AbortController().signal },
+  )
+  assert.match(h.sends[1].content[0].text, /The root agent sent this through the group chat\./)
+  assert.match(h.sends[1].content[0].text, /Reply with chat_post\(\{ message \}\)/)
+
+  // Child -> child: reply to the named sender with chat_send.
+  await h.tools.get('chat_send').def.execute(
+    { agent: 'tester', message: 'between children' },
+    { agent: h.agents.get('child-1'), signal: new AbortController().signal },
+  )
+  assert.match(h.sends[2].content[0].text, /worker sent this through the group chat\./)
+  assert.match(h.sends[2].content[0].text, /Reply with chat_send\(\{ agent: "worker", message \}\)/)
+})
+
+test('target guards: self, non-member, forged id, one-shot, empty and oversized text', async () => {
+  const h = makeHarness()
+  const sig = new AbortController().signal
+  const root = h.agents.get('root-1')
+  const send = (args, agent = root) => h.tools.get('chat_send').def.execute(args, { agent, signal: sig })
+
+  await assert.rejects(send({ agent: 'lead', message: 'x' }), /cannot target the sender itself/)
+  await assert.rejects(send({ agent: 'worker', message: 'x' }, h.agents.get('child-1')), /cannot target the sender itself/)
+  await assert.rejects(send({ agent: 'once', message: 'x' }), /not a member of this session tree/)
+  await assert.rejects(send({ agent: 'fake-id', message: 'x' }), /not a member of this session tree/)
+  await assert.rejects(send({ agent: '', message: 'x' }), /exactly one member/)
+  await assert.rejects(send({ agent: 'worker', message: '   ' }), /non-empty/)
+  await assert.rejects(send({ agent: 'worker', message: 'x'.repeat(8001) }), /at most 8000/)
+  assert.throws(() => h.tools.get('chat_read').def.execute({ limit: '10' }, { agent: root, signal: sig }), /invalid limit/)
+  assert.throws(() => h.tools.get('chat_read').def.execute({ limit: 0 }, { agent: root, signal: sig }), /invalid limit/)
+  assert.throws(() => h.tools.get('chat_read').def.execute({ limit: 201 }, { agent: root, signal: sig }), /invalid limit/)
+  assert.deepEqual((await h.state('root-1')).body.messages, [])
+})
+
+test('room retention keeps only the newest maxMessages', async () => {
+  const h = makeHarness({ maxMessages: 2 })
+  const child = h.agents.get('child-1')
+  for (const text of ['one', 'two', 'three']) {
+    await h.tools.get('chat_post').def.execute({ message: text }, { agent: child, signal: new AbortController().signal })
+  }
+  assert.deepEqual((await h.state('root-1')).body.messages.map((m) => m.text), ['two', 'three'])
+  assert.deepEqual((await h.read(child)).map((m) => m.text), ['two', 'three'])
+})
+
+test('notifyRoot modes: inject, followup, off', async () => {
+  const inject = makeHarness()
+  const injected = await inject.tools.get('chat_post').def.execute(
+    { message: 'wake' }, { agent: inject.agents.get('child-1'), signal: new AbortController().signal },
+  )
+  assert.equal(injected.delivered, true)
+  assert.equal(inject.inbox[0].mode, 'inject')
+  assert.equal((await inject.state('root-1')).body.messages[0].delivery, 'delivered')
+
+  const follow = makeHarness({ notifyRoot: 'followup' })
+  const followed = await follow.tools.get('chat_post').def.execute(
+    { message: 'wake' }, { agent: follow.agents.get('child-1'), signal: new AbortController().signal },
+  )
+  assert.equal(followed.delivered, true)
+  assert.equal(follow.inbox[0].mode, 'followup')
+
+  const off = makeHarness({ notifyRoot: 'off' })
+  const quiet = await off.tools.get('chat_post').def.execute(
+    { message: 'quiet' }, { agent: off.agents.get('child-1'), signal: new AbortController().signal },
+  )
+  assert.equal(quiet.delivered, false)
+  assert.equal(off.inbox.length, 0)
+  assert.equal((await off.state('root-1')).body.messages[0].delivery, 'recorded')
+})
+
+test('root inbox rejection records the message as recorded instead of delivered', async () => {
+  const h = makeHarness()
+  h.agents.get('root-1').inject = () => { throw new Error('root inbox closed') }
+  h.agents.get('root-1').followup = () => { throw new Error('root inbox closed') }
+
+  const posted = await h.tools.get('chat_post').def.execute(
+    { message: 'no root' }, { agent: h.agents.get('child-1'), signal: new AbortController().signal },
+  )
+  assert.equal(posted.delivered, false)
+
+  const sent = await h.tools.get('chat_send').def.execute(
+    { agent: 'lead', message: 'also no root' },
+    { agent: h.agents.get('child-1'), signal: new AbortController().signal },
+  )
+  assert.equal(sent.delivered, false)
+  assert.deepEqual((await h.state('root-1')).body.messages.map((m) => m.delivery),
+    ['recorded', 'recorded'])
+})
+
+test('send route delivers through the live root agent and trims the text', async () => {
+  const h = makeHarness()
+  const ok = await h.post({ sessionId: 'root-1', targetId: 'child-2', text: ' hi ' })
+  assert.equal(ok.status, 200)
+  assert.equal(ok.body.ok, true)
+  assert.equal(ok.body.delivered, true)
+  assert.equal(ok.body.message.text, 'hi')
+  assert.equal(ok.body.message.delivery, 'delivered')
+  assert.deepEqual(
+    { sender: h.sends[0].sender, targetId: h.sends[0].targetId },
+    { sender: 'root-1', targetId: 'child-2' },
+  )
+  assert.match(h.sends[0].content[0].text, /Reply with chat_post\(\{ message \}\)/)
+  assert.deepEqual((await h.state('root-1')).body.messages.map((m) => [m.text, m.delivery]),
+    [['hi', 'delivered']])
+})
+
+test('send route falls back to a live target when the root agent is unloaded', async () => {
+  const h = makeHarness()
+  h.agents.delete('root-1')
+  const ok = await h.post({ sessionId: 'root-1', targetId: 'child-1', text: 'fallback' })
+  assert.equal(ok.status, 200)
+  assert.equal(ok.body.delivered, true)
+  assert.equal(h.inbox.at(-1).to, 'child-1')
+  assert.equal(h.inbox.at(-1).mode, 'followup')
+  assert.equal((await h.state('root-1')).body.messages[0].delivery, 'delivered')
+})
+
+test('send route records only when neither the root nor the target is live', async () => {
+  const h = makeHarness()
+  h.agents.delete('root-1')
+  h.agents.delete('child-2')
+  const result = await h.post({ sessionId: 'root-1', targetId: 'child-2', text: 'recorded only' })
+  assert.equal(result.status, 200)
+  assert.equal(result.body.ok, true)
+  assert.equal(result.body.delivered, false)
+  assert.equal(result.body.message.delivery, 'recorded')
+  assert.equal(h.inbox.length, 0)
+  assert.deepEqual((await h.state('root-1')).body.messages.map((m) => [m.text, m.delivery]),
+    [['recorded only', 'recorded']])
+})
+
+test('send route failure returns 502 and records a failed message', async () => {
+  const h = makeHarness({ sendMessageImpl: () => { throw new Error('inbox closed') } })
+  const result = await h.post({ sessionId: 'root-1', targetId: 'child-2', text: 'lost' })
+  assert.equal(result.status, 502)
+  assert.equal(result.body.ok, false)
+  assert.equal(result.body.message.delivery, 'failed')
+  assert.match(result.body.error, /inbox closed/)
+  assert.deepEqual((await h.state('root-1')).body.messages.map((m) => m.delivery), ['failed'])
+})
+
+test('peer inbox rejection throws and records the message as failed', async () => {
+  const h = makeHarness({ sendMessageImpl: () => { throw new Error('inbox closed') } })
+  await assert.rejects(
+    h.tools.get('chat_send').def.execute(
+      { agent: 'tester', message: 'lost' },
+      { agent: h.agents.get('child-1'), signal: new AbortController().signal },
+    ),
+    /recorded but delivery failed: inbox closed/,
+  )
+  assert.deepEqual((await h.state('root-1')).body.messages.map((m) => [m.text, m.delivery]),
+    [['lost', 'failed']])
+})
+
+test('route states: root, child, unavailable, missing sessionId, and input validation', async () => {
+  const h = makeHarness()
+  const sig = new AbortController().signal
+  await h.tools.get('chat_post').def.execute(
+    { message: 'visible' }, { agent: h.agents.get('child-1'), signal: sig },
+  )
+
+  const rootState = await h.state('root-1')
+  assert.equal(rootState.status, 200)
+  assert.equal(rootState.body.isRoot, true)
+  assert.equal(rootState.body.rootId, 'root-1')
+  assert.equal(rootState.body.rootLive, true)
+  assert.deepEqual(rootState.body.children.map((c) => c.name),
+    ['worker', 'tester', 'silent', 'worker/helper'])
+  assert.deepEqual(rootState.body.messages.map((m) => m.text), ['visible'])
+
+  const childState = await h.state('child-1')
+  assert.equal(childState.status, 200)
+  assert.deepEqual(childState.body, { isRoot: false, rootId: 'root-1' })
+
+  const unknownState = await h.state('no-such-session')
+  assert.equal(unknownState.status, 200)
+  assert.deepEqual(unknownState.body, { isRoot: false, unavailable: true })
+
+  const missingState = await h.routes.get('/api/session-chat.state').fetch(
+    new Request('http://x/api/session-chat.state'),
+  )
+  assert.equal(missingState.status, 400)
+
+  // POST validation: malformed body, missing fields, empty/oversized text,
+  // unknown session, child session, one-shot target.
+  assert.equal((await h.sendRaw('not json')).status, 400)
+  assert.equal((await h.sendRaw('[]')).status, 400)
+  assert.equal((await h.sendRaw('{"sessionId":"root-1"}')).status, 400)
+  assert.equal((await h.post({ sessionId: 'root-1', targetId: 'child-1', text: ' ' })).status, 400)
+  assert.equal((await h.post({ sessionId: 'root-1', targetId: 'child-1', text: 'x'.repeat(8001) })).status, 400)
+  assert.equal((await h.post({ sessionId: 'nope', targetId: 'child-1', text: 'x' })).status, 404)
+  assert.equal((await h.post({ sessionId: 'child-1', targetId: 'child-2', text: 'x' })).status, 400)
+  assert.equal((await h.post({ sessionId: 'root-1', targetId: 'child-1x', text: 'x' })).status, 400)
+})
+
+test('two roots keep separate rooms', async () => {
+  const h = makeHarness()
+  const sig = new AbortController().signal
+  await h.tools.get('chat_post').def.execute({ message: 'room one' }, { agent: h.agents.get('child-1'), signal: sig })
+  await h.tools.get('chat_post').def.execute({ message: 'room two' }, { agent: h.agents.get('child-3'), signal: sig })
+  assert.deepEqual((await h.state('root-1')).body.messages.map((m) => m.text), ['room one'])
+  assert.deepEqual((await h.state('root-2')).body.messages.map((m) => m.text), ['room two'])
+  assert.deepEqual((await h.read(h.agents.get('child-1'))).map((m) => m.text), ['room one'])
+})
+
+test('anchor boundary: orphan chat_post fails closed, a loaded root session stays recorded', async () => {
+  // Case 1: no live owner and the root Session is gone, so rootIdOfSession can
+  // only stop at the child. The write must be rejected, not stranded.
+  const gone = makeHarness({ rootOfOverride: () => { throw new Error('agent has no active runtime owner') } })
+  gone.sessions.delete('root-1')
+  await assert.rejects(
+    gone.tools.get('chat_post').def.execute(
+      { message: 'orphan' }, { agent: gone.agents.get('child-1'), signal: new AbortController().signal },
+    ),
+    /session tree root is not loaded; retry after it resumes/,
+  )
+  gone.sessions.set('root-1', gone.root1)
+  assert.deepEqual((await gone.state('root-1')).body.messages, [])
+  assert.deepEqual(await gone.read(gone.agents.get('child-1')), [])
+
+  // Case 2: the root Session is still loaded (the Agent was disposed later),
+  // so the room anchor is a true root and a recorded-only post is valid.
+  const loaded = makeHarness({ rootOfOverride: () => { throw new Error('agent has no active runtime owner') } })
+  const result = await loaded.tools.get('chat_post').def.execute(
+    { message: 'kept' }, { agent: loaded.agents.get('child-1'), signal: new AbortController().signal },
+  )
+  assert.equal(result.delivered, false)
+  assert.deepEqual((await loaded.state('root-1')).body.messages.map((m) => [m.text, m.delivery]),
+    [['kept', 'recorded']])
+})

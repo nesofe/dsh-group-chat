@@ -361,6 +361,14 @@ export function apply(ctx, config = {}) {
           'chat_post is for subagents. As the root agent, use chat_send({ agent, message }) with one explicit target: the chat has no broadcast.',
         )
       }
+      // The room is keyed by the tree root. When that root Agent is gone and
+      // its Session is gone too, `rootIdOfSession` can only stop at a subagent,
+      // so writing would strand the message in a room no root window reads.
+      // Fail closed instead; a root Session that is merely loaded without its
+      // Agent is a true anchor and stays a valid recorded-only write.
+      if (root === undefined && isSubagentSession(ctx.sessions.get(rootId))) {
+        throw new Error('the session tree root is not loaded; retry after it resumes')
+      }
       const notified = notifyRoot(root, agent.id, self, text)
       const message = appendMessage(rootId, {
         from: agent.id,
@@ -452,7 +460,7 @@ export function apply(ctx, config = {}) {
         await ctx.subagents.sendMessage(
           agent,
           targetId,
-          [{ type: 'text', text: chatDeliveryText(text, 'peer', self) }],
+          [{ type: 'text', text: chatDeliveryText(text, agent.id === root?.id ? 'root' : 'peer', self) }],
           { signal: exec.signal },
         )
         message.delivery = 'delivered'
