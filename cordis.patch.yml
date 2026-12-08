@@ -1,0 +1,5 @@
+# One Host row owns the room store, the three chat tools, and the two
+# browser routes; the package's `dsh.client` section serves the chat window.
+- insert:
+    - id: dsh-group-chat
+      name: '@local/dsh-group-chat'
