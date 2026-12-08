@@ -338,10 +338,10 @@ window.__ModuleLoader__.load({
       }
 
       if (data === null || data.isRoot !== true) return null
+      const rootId = data.rootId
 
       const unread = messages.filter(
-        (message) =>
-          message.from !== 'human' && message.from !== data.rootId && message.time > lastSeen,
+        (message) => message.from !== 'human' && message.from !== rootId && message.time > lastSeen,
       ).length
       const running = children.some((child) => child.activity === 'running')
       const triggerLabel = unread > 0 ? t('openAriaWithUnread', { count: unread }) : t('openAria')
