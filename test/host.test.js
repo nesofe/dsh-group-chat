@@ -24,6 +24,7 @@ import { apply } from '../index.js'
 const TEST_ROOT = mkdtempSync(join(tmpdir(), 'dsh-group-chat-test-'))
 const harnesses = []
 let homeSeq = 0
+let imageSeq = 0
 
 function roomDirOf(home) {
   return join(home, 'plugin-data', 'dsh-group-chat', 'rooms')
@@ -33,8 +34,104 @@ function roomFileOf(home, rootId) {
   return join(roomDirOf(home), `${encodeURIComponent(rootId)}.json`)
 }
 
+/** Write one temp image file and return its absolute path. */
+function imageFile(name, bytes) {
+  const directory = join(TEST_ROOT, `images-${++imageSeq}`)
+  mkdirSync(directory, { recursive: true })
+  const file = join(directory, name)
+  writeFileSync(file, bytes)
+  return file
+}
+
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms))
+}
+
+/** A 1x1 transparent PNG; its bytes are what the fake attachment store persists. */
+const PNG_1X1 = Buffer.from(
+  'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==',
+  'base64',
+)
+
+function codedError(code, message) {
+  const error = new Error(message)
+  error.code = code
+  return error
+}
+
+/** The same magic-byte check the plugin uses, so the stub never accepts a renamed BMP. */
+function sniffTestImage(data) {
+  if (data.length >= 8 && [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]
+    .every((byte, index) => data[index] === byte)) return 'image/png'
+  if (data.length >= 3 && data[0] === 0xff && data[1] === 0xd8 && data[2] === 0xff) return 'image/jpeg'
+  const ascii = (offset, value) => value.split('').every((ch, index) => data[offset + index] === ch.charCodeAt(0))
+  if (ascii(0, 'GIF87a') || ascii(0, 'GIF89a')) return 'image/gif'
+  if (ascii(0, 'RIFF') && ascii(8, 'WEBP')) return 'image/webp'
+  return undefined
+}
+
+/**
+ * A faithful in-memory stub of the Host `attachments` service: magic-byte
+ * validation, content-addressed refs, and read-back. The tests assert bytes,
+ * not the service's real decode/normalization (see README "Manual smoke").
+ */
+function makeAttachmentStore() {
+  const objects = new Map()
+  const calls = { validate: [], save: [], read: [] }
+  let serial = 0
+  let readFailure
+  const store = {
+    imageLimits: {
+      maxImageBytes: 50 * 1024 * 1024,
+      maxImagesPerMessage: 10,
+      maxMessageImageBytes: 200 * 1024 * 1024,
+      maxImagePixels: 64_000_000,
+      maxImageDimension: 65_535,
+      mediaTypes: ['image/png', 'image/jpeg', 'image/webp', 'image/gif'],
+    },
+    async validateImage(input) {
+      calls.validate.push(input)
+      if (!(input.data instanceof Uint8Array) || input.data.byteLength === 0) {
+        throw codedError('INVALID_IMAGE', 'Image is empty.')
+      }
+      const detected = sniffTestImage(input.data)
+      if (detected === undefined) throw codedError('INVALID_IMAGE', 'Image bytes are not a supported image.')
+      if (detected !== input.mediaType) {
+        throw codedError('IMAGE_TYPE_MISMATCH', 'Declared image type does not match its bytes.')
+      }
+    },
+    async saveImage(input) {
+      calls.save.push(input)
+      serial += 1
+      const attachmentId = `sha256:${serial.toString(16).padStart(64, '0')}`
+      const ref = {
+        attachmentId,
+        mediaType: input.mediaType,
+        bytes: input.data.byteLength,
+        width: 1,
+        height: 1,
+        ...(input.name === undefined ? {} : { name: input.name }),
+      }
+      objects.set(attachmentId, { ref, data: Uint8Array.from(input.data) })
+      return ref
+    },
+    async readImage(ref) {
+      calls.read.push(ref)
+      if (readFailure !== undefined) throw readFailure
+      const object = objects.get(ref.attachmentId)
+      if (object === undefined) throw codedError('ATTACHMENT_NOT_FOUND', 'Attachment object is missing.')
+      return { ref, data: Uint8Array.from(object.data) }
+    },
+    objects,
+    calls,
+    drop(attachmentId) {
+      objects.delete(attachmentId)
+    },
+    failRead(error) {
+      readFailure = error
+    },
+  }
+  return store
 }
 
 after(() => {
@@ -62,9 +159,10 @@ function session(id, origin, parentSession) {
  * never leak into another; `home` lets a test reuse a previous harness slot to
  * simulate a Host restart. `rootOfOverride` simulates `ctx.subagents.rootOf`
  * throwing (no live runtime owner); `sendMessageImpl` simulates the target
- * inbox rejecting a message.
+ * inbox rejecting a message; `attachments` installs the optional image store
+ * (omitted, the plugin must run with images off and text intact).
  */
-function makeHarness({ maxMessages, notifyRoot, rootOfOverride, sendMessageImpl, home } = {}) {
+function makeHarness({ maxMessages, notifyRoot, rootOfOverride, sendMessageImpl, attachments, home } = {}) {
   const dshHome = home ?? join(TEST_ROOT, `home-${++homeSeq}`)
   mkdirSync(dshHome, { recursive: true })
   process.env.DSH_HOME = dshHome
@@ -166,9 +264,20 @@ function makeHarness({ maxMessages, notifyRoot, rootOfOverride, sendMessageImpl,
         return 'inbox-1'
       },
     },
-    inject(_deps, cb) {
+    inject(deps, cb) {
+      const makeEffect = (fn) => {
+        const dispose = fn()
+        if (typeof dispose === 'function') disposers.push(dispose)
+        return { dispose: async () => {} }
+      }
+      // Cordis never starts an inject callback whose service is absent.
+      if (Array.isArray(deps) && deps.includes('attachments')) {
+        if (attachments === undefined) return
+        cb({ effect: makeEffect, attachments })
+        return
+      }
       cb({
-        effect: (fn) => fn(),
+        effect: makeEffect,
         connection: {
           fetch: {
             register(route) {
@@ -190,6 +299,7 @@ function makeHarness({ maxMessages, notifyRoot, rootOfOverride, sendMessageImpl,
 
   const stateRoute = routes.get('/api/session-chat.state')
   const sendRoute = routes.get('/api/session-chat.send')
+  const imageRoute = routes.get('/api/session-chat.image')
 
   async function state(id) {
     const response = await stateRoute.fetch(
@@ -220,6 +330,18 @@ function makeHarness({ maxMessages, notifyRoot, rootOfOverride, sendMessageImpl,
     return tools.get('chat_read').def.execute(args, { agent, signal: new AbortController().signal })
   }
 
+  async function image(rootId, attachmentId) {
+    const response = await imageRoute.fetch(new Request(
+      `http://x/api/session-chat.image?rootId=${encodeURIComponent(rootId)}&id=${encodeURIComponent(attachmentId)}`,
+    ))
+    return {
+      status: response.status,
+      contentType: response.headers.get('content-type'),
+      cacheControl: response.headers.get('cache-control'),
+      bytes: new Uint8Array(await response.arrayBuffer()),
+    }
+  }
+
   let disposed = false
   function dispose() {
     if (disposed) return
@@ -235,8 +357,8 @@ function makeHarness({ maxMessages, notifyRoot, rootOfOverride, sendMessageImpl,
   }
 
   const harness = {
-    tools, routes, sections, sessions, agents, inbox, sends,
-    state, post, sendRaw, read, root1, root2, home: dshHome, dispose,
+    tools, routes, sections, sessions, agents, inbox, sends, attachments,
+    state, post, sendRaw, read, image, root1, root2, home: dshHome, dispose,
   }
   harnesses.push(harness)
   return harness
@@ -741,4 +863,528 @@ test('persistence: disposal flushes a pending debounce immediately', async () =>
   assert.equal(existsSync(file), true)
   const payload = JSON.parse(readFileSync(file, 'utf8'))
   assert.deepEqual(payload.messages.map((m) => m.text), ['flushed'])
+})
+
+// ---------------------------------------------------------------------------
+// Images: tools, the send route, the image route, and persistence.
+// ---------------------------------------------------------------------------
+
+test('image chat_send: the room keeps the ref and the recipient gets an image block', async () => {
+  const attachments = makeAttachmentStore()
+  const h = makeHarness({ attachments })
+  const file = imageFile('picture.png', PNG_1X1)
+  const result = await h.tools.get('chat_send').def.execute(
+    { agent: 'tester', message: 'look at this', image_path: file },
+    { agent: h.agents.get('child-1'), signal: new AbortController().signal },
+  )
+  assert.equal(result.target, 'tester')
+  assert.equal(result.delivered, true)
+  assert.equal(result.imageDelivered, true)
+  assert.match(result.imageId, /^sha256:/)
+  assert.equal(h.sends.length, 1)
+  const [imageBlock, textBlock] = h.sends[0].content
+  assert.equal(imageBlock.type, 'image')
+  assert.equal(imageBlock.attachment.attachmentId, result.imageId)
+  assert.match(textBlock.text, /look at this/)
+  assert.match(textBlock.text, /Reply with chat_send/)
+  const message = (await h.state('root-1')).body.messages[0]
+  assert.equal(message.image.attachmentId, result.imageId)
+  assert.equal(message.image.mediaType, 'image/png')
+  assert.equal(message.image.name, 'picture.png')
+  assert.deepEqual(message.image, imageBlock.attachment)
+  const recipientView = await h.read(h.agents.get('child-2'))
+  assert.equal(recipientView[0].image.attachmentId, result.imageId)
+})
+
+test('image chat_send to the root injects an image block and keeps the room image', async () => {
+  const h = makeHarness({ attachments: makeAttachmentStore() })
+  const file = imageFile('to-root.png', PNG_1X1)
+  const result = await h.tools.get('chat_send').def.execute(
+    { agent: 'lead', image_path: file },
+    { agent: h.agents.get('child-1'), signal: new AbortController().signal },
+  )
+  assert.equal(result.target, 'lead')
+  assert.equal(result.delivered, true)
+  assert.equal(result.imageDelivered, true)
+  assert.equal(h.sends.length, 0)
+  assert.equal(h.inbox[0].m.content[0].type, 'image')
+  assert.match(h.inbox[0].m.content[1].text, /\[image\] to-root\.png/)
+  const message = (await h.state('root-1')).body.messages[0]
+  assert.equal(message.text, '')
+  assert.equal(message.image.attachmentId, result.imageId)
+})
+
+test('image delivery fallback: a refused image retries as text and keeps the room image', async () => {
+  const attachments = makeAttachmentStore()
+  let calls = 0
+  const h = makeHarness({
+    attachments,
+    sendMessageImpl: () => {
+      calls += 1
+      if (calls === 1) throw new Error('model does not support image input')
+      return 'inbox-2'
+    },
+  })
+  const file = imageFile('picture.png', PNG_1X1)
+  const result = await h.tools.get('chat_send').def.execute(
+    { agent: 'tester', message: 'with image', image_path: file },
+    { agent: h.agents.get('child-1'), signal: new AbortController().signal },
+  )
+  assert.equal(result.delivered, true)
+  assert.equal(result.imageDelivered, false)
+  assert.equal(h.sends.length, 2)
+  assert.equal(h.sends[0].content[0].type, 'image')
+  assert.equal(h.sends[1].content.length, 1)
+  assert.equal(h.sends[1].content[0].type, 'text')
+  assert.match(h.sends[1].content[0].text, /with image/)
+  assert.match(h.sends[1].content[0].text, /\[image\] picture\.png（收件人模型不支持图片）/)
+  const message = (await h.state('root-1')).body.messages[0]
+  assert.equal(message.image.attachmentId, result.imageId)
+  assert.equal(message.image.name, 'picture.png')
+  assert.equal(message.delivery, 'delivered')
+})
+
+test('image format guard: BMP and disguised text are refused before any room write', async () => {
+  const h = makeHarness({ attachments: makeAttachmentStore() })
+  const bmp = imageFile('photo.bmp', Buffer.from([0x42, 0x4d, 0x00, 0x00, 0x00, 0x00]))
+  const disguised = imageFile('fake.png', Buffer.from('this is not an image'))
+  const send = (imagePath) => h.tools.get('chat_send').def.execute(
+    { agent: 'tester', message: 'bad', image_path: imagePath },
+    { agent: h.agents.get('child-1'), signal: new AbortController().signal },
+  )
+  await assert.rejects(send(bmp), /BMP images are not supported/)
+  await assert.rejects(send(disguised), /unsupported image format/)
+  await assert.rejects(send('/no/such/file.png'), /cannot read image file/)
+  assert.deepEqual((await h.state('root-1')).body.messages, [])
+  assert.equal(h.sends.length, 0)
+  assert.equal(h.attachments.calls.validate.length, 0)
+  assert.equal(h.attachments.calls.save.length, 0)
+})
+
+test('send route accepts a base64 image, records it, and the image route serves the same bytes', async () => {
+  const h = makeHarness({ attachments: makeAttachmentStore() })
+  const result = await h.post({
+    sessionId: 'root-1',
+    targetId: 'child-2',
+    text: '',
+    image: { data: PNG_1X1.toString('base64'), mediaType: 'image/png', name: 'shot.png' },
+  })
+  assert.equal(result.status, 200)
+  assert.equal(result.body.ok, true)
+  assert.equal(result.body.delivered, true)
+  assert.equal(result.body.imageDelivered, true)
+  assert.equal(result.body.message.text, '')
+  assert.equal(result.body.message.image.name, 'shot.png')
+  assert.equal(h.sends[0].content[0].type, 'image')
+  assert.equal(h.sends[0].content[0].attachment.attachmentId, result.body.message.image.attachmentId)
+
+  const message = (await h.state('root-1')).body.messages[0]
+  const served = await h.image('root-1', message.image.attachmentId)
+  assert.equal(served.status, 200)
+  assert.equal(served.contentType, 'image/png')
+  assert.equal(served.cacheControl, 'private, max-age=31536000, immutable')
+  assert.deepEqual(served.bytes, new Uint8Array(PNG_1X1))
+
+  // The send route refuses an invalid upload without writing a message.
+  const mismatch = await h.post({
+    sessionId: 'root-1',
+    targetId: 'child-2',
+    text: '',
+    image: { data: Buffer.from('BM nope').toString('base64'), mediaType: 'image/png' },
+  })
+  assert.equal(mismatch.status, 400)
+  assert.equal((await h.state('root-1')).body.messages.length, 1)
+})
+
+test('image route: missing/unknown/mismatched ids are 404, read faults are explicit', async () => {
+  const attachments = makeAttachmentStore()
+  const h = makeHarness({ attachments })
+  await h.post({
+    sessionId: 'root-1',
+    targetId: 'child-2',
+    text: '',
+    image: { data: PNG_1X1.toString('base64'), mediaType: 'image/png' },
+  })
+  const attachmentId = (await h.state('root-1')).body.messages[0].image.attachmentId
+
+  assert.equal((await h.image('root-1', 'sha256:unknown')).status, 404)
+  assert.equal((await h.image('root-2', attachmentId)).status, 404)
+  const missingParams = await h.routes.get('/api/session-chat.image').fetch(
+    new Request('http://x/api/session-chat.image'),
+  )
+  assert.equal(missingParams.status, 400)
+
+  h.attachments.drop(attachmentId)
+  assert.equal((await h.image('root-1', attachmentId)).status, 404)
+
+  const failing = makeHarness({ attachments: makeAttachmentStore() })
+  await failing.post({
+    sessionId: 'root-1',
+    targetId: 'child-2',
+    text: '',
+    image: { data: PNG_1X1.toString('base64'), mediaType: 'image/png' },
+  })
+  const failingId = (await failing.state('root-1')).body.messages[0].image.attachmentId
+  failing.attachments.failRead(codedError('ATTACHMENT_READ_FAILED', 'storage is unreadable'))
+  const failed = await failing.image('root-1', failingId)
+  assert.equal(failed.status, 500)
+})
+
+test('persistence: an image ref survives a restart and stays readable', async () => {
+  const store = makeAttachmentStore()
+  const first = makeHarness({ attachments: store })
+  const file = imageFile('saved.png', PNG_1X1)
+  const result = await first.tools.get('chat_post').def.execute(
+    { message: 'persisted image', image_path: file },
+    { agent: first.agents.get('child-1'), signal: new AbortController().signal },
+  )
+  assert.equal(result.imageDelivered, true)
+  assert.equal(first.inbox[0].m.content[0].type, 'image')
+  assert.match(first.inbox[0].m.content[1].text, /persisted image/)
+  first.dispose()
+
+  const payload = JSON.parse(readFileSync(roomFileOf(first.home, 'root-1'), 'utf8'))
+  assert.equal(payload.messages[0].images.length, 1)
+  assert.equal(payload.messages[0].images[0].attachmentId, result.imageId)
+  assert.equal(payload.messages[0].images[0].name, 'saved.png')
+  assert.equal(payload.messages[0].image, undefined)
+
+  const second = makeHarness({ home: first.home, attachments: store })
+  const message = (await second.state('root-1')).body.messages[0]
+  assert.equal(message.image.attachmentId, result.imageId)
+  const visible = await second.read(second.agents.get('child-1'))
+  assert.equal(visible[0].image.attachmentId, result.imageId)
+  const served = await second.image('root-1', result.imageId)
+  assert.equal(served.status, 200)
+  assert.deepEqual(served.bytes, new Uint8Array(PNG_1X1))
+})
+
+test('no attachments service: image paths report the feature is unavailable while text still works', async () => {
+  const h = makeHarness()
+  const file = imageFile('disabled.png', PNG_1X1)
+  await assert.rejects(
+    h.tools.get('chat_send').def.execute(
+      { agent: 'tester', message: 'cannot send image', image_path: file },
+      { agent: h.agents.get('child-1'), signal: new AbortController().signal },
+    ),
+    /图片功能不可用/,
+  )
+  assert.deepEqual((await h.state('root-1')).body.messages, [])
+
+  const text = await h.tools.get('chat_send').def.execute(
+    { agent: 'tester', message: 'text still works' },
+    { agent: h.agents.get('child-1'), signal: new AbortController().signal },
+  )
+  assert.equal(text.delivered, true)
+  assert.equal(h.sends.length, 1)
+
+  const route = await h.post({
+    sessionId: 'root-1',
+    targetId: 'child-2',
+    text: '',
+    image: { data: PNG_1X1.toString('base64'), mediaType: 'image/png' },
+  })
+  assert.equal(route.status, 503)
+  assert.match(route.body.error, /图片功能不可用/)
+  assert.deepEqual((await h.state('root-1')).body.messages.map((m) => m.text), ['text still works'])
+})
+
+test('send route falls back to text when the target rejects the image', async () => {
+  const attachments = makeAttachmentStore()
+  let calls = 0
+  const h = makeHarness({
+    attachments,
+    sendMessageImpl: () => {
+      calls += 1
+      if (calls === 1) throw new Error('Model "x" does not support image input.')
+      return 'inbox-2'
+    },
+  })
+  const result = await h.post({
+    sessionId: 'root-1',
+    targetId: 'child-2',
+    text: 'photo from the human',
+    image: { data: PNG_1X1.toString('base64'), mediaType: 'image/png', name: 'human.png' },
+  })
+  assert.equal(result.status, 200)
+  assert.equal(result.body.ok, true)
+  assert.equal(result.body.delivered, true)
+  assert.equal(result.body.imageDelivered, false)
+  assert.equal(h.sends.length, 2)
+  assert.equal(h.sends[0].content[0].type, 'image')
+  assert.equal(h.sends[1].content.length, 1)
+  assert.match(h.sends[1].content[0].text, /\[image\] human\.png（收件人模型不支持图片）/)
+  assert.match(h.sends[1].content[0].text, /The human operator sent this/)
+  const message = (await h.state('root-1')).body.messages[0]
+  assert.equal(message.image.name, 'human.png')
+  assert.equal(message.delivery, 'delivered')
+})
+
+test('chat_post retries the root notice as text when the image notice is refused', async () => {
+  const h = makeHarness({ attachments: makeAttachmentStore() })
+  const inbox = h.agents.get('root-1')
+  const originalInject = inbox.inject
+  let calls = 0
+  inbox.inject = (message) => {
+    calls += 1
+    if (calls === 1) throw new Error('root inbox refused the image block')
+    originalInject(message)
+  }
+  const file = imageFile('root-fallback.png', PNG_1X1)
+  const result = await h.tools.get('chat_post').def.execute(
+    { message: 'look', image_path: file },
+    { agent: h.agents.get('child-1'), signal: new AbortController().signal },
+  )
+  assert.equal(result.delivered, true)
+  assert.equal(result.imageDelivered, false)
+  assert.equal(h.inbox.length, 1)
+  assert.equal(h.inbox[0].m.content.length, 1)
+  assert.equal(h.inbox[0].m.content[0].type, 'text')
+  assert.match(h.inbox[0].m.content[0].text, /\[image\] root-fallback\.png（根代理模型不支持图片）/)
+  const message = (await h.state('root-1')).body.messages[0]
+  assert.equal(message.image.name, 'root-fallback.png')
+  assert.equal(message.delivery, 'delivered')
+})
+
+// ---------------------------------------------------------------------------
+// Multi-image messages: 1–10 images per message and the legacy single alias.
+// ---------------------------------------------------------------------------
+
+test('multi-image chat_send stores 2 images and delivers 2 image blocks', async () => {
+  const h = makeHarness({ attachments: makeAttachmentStore() })
+  const files = [imageFile('one.png', PNG_1X1), imageFile('two.png', PNG_1X1)]
+  const result = await h.tools.get('chat_send').def.execute(
+    { agent: 'tester', message: 'two pictures', image_paths: files },
+    { agent: h.agents.get('child-1'), signal: new AbortController().signal },
+  )
+  assert.equal(result.delivered, true)
+  assert.equal(result.imageDelivered, true)
+  assert.equal(result.imageId, undefined)
+  assert.equal(result.imageIds.length, 2)
+  assert.equal(h.sends.length, 1)
+  const content = h.sends[0].content
+  assert.deepEqual(content.slice(0, 2).map((block) => block.type), ['image', 'image'])
+  assert.equal(content[2].type, 'text')
+  assert.match(content[2].text, /two pictures/)
+  const message = (await h.state('root-1')).body.messages[0]
+  assert.equal(message.image, undefined)
+  assert.deepEqual(message.images.map((image) => image.name), ['one.png', 'two.png'])
+  assert.deepEqual(message.images.map((image) => image.attachmentId), result.imageIds)
+  const viewed = await h.read(h.agents.get('child-2'))
+  assert.equal(viewed[0].images.length, 2)
+})
+
+test('multi-image fallback text names every image', async () => {
+  const attachments = makeAttachmentStore()
+  let calls = 0
+  const h = makeHarness({
+    attachments,
+    sendMessageImpl: () => {
+      calls += 1
+      if (calls === 1) throw new Error('model does not support image input')
+      return 'inbox-2'
+    },
+  })
+  const files = [imageFile('alpha.png', PNG_1X1), imageFile('beta.png', PNG_1X1)]
+  const result = await h.tools.get('chat_send').def.execute(
+    { agent: 'tester', image_paths: files },
+    { agent: h.agents.get('child-1'), signal: new AbortController().signal },
+  )
+  assert.equal(result.imageDelivered, false)
+  assert.equal(h.sends.length, 2)
+  assert.equal(h.sends[1].content.length, 1)
+  assert.match(h.sends[1].content[0].text, /\[image\] alpha\.png, beta\.png（收件人模型不支持图片）/)
+  const message = (await h.state('root-1')).body.messages[0]
+  assert.equal(message.images.length, 2)
+})
+
+test('send route accepts 10 images and the image route reads each one back', async () => {
+  const h = makeHarness({ attachments: makeAttachmentStore() })
+  const png = PNG_1X1.toString('base64')
+  const images = Array.from({ length: 10 }, (_value, index) => ({
+    data: png,
+    mediaType: 'image/png',
+    name: `photo-${index + 1}.png`,
+  }))
+  const result = await h.post({ sessionId: 'root-1', targetId: 'child-2', text: '', images })
+  assert.equal(result.status, 200)
+  assert.equal(result.body.ok, true)
+  assert.equal(result.body.imageDelivered, true)
+  assert.equal(result.body.imageIds.length, 10)
+  const message = (await h.state('root-1')).body.messages[0]
+  assert.equal(message.images.length, 10)
+  assert.deepEqual(message.images.map((image) => image.name), images.map((image) => image.name))
+  assert.deepEqual(
+    h.sends[0].content.map((block) => block.type),
+    Array.from({ length: 10 }, () => 'image'),
+  )
+  for (const ref of message.images) {
+    const served = await h.image('root-1', ref.attachmentId)
+    assert.equal(served.status, 200)
+    assert.equal(served.contentType, 'image/png')
+    assert.deepEqual(served.bytes, new Uint8Array(PNG_1X1))
+  }
+})
+
+test('image count limits: 11 tool paths fail and 11 route images return 400', async () => {
+  const h = makeHarness({ attachments: makeAttachmentStore() })
+  const files = Array.from({ length: 11 }, (_value, index) => imageFile(`many-${index}.png`, PNG_1X1))
+  await assert.rejects(
+    h.tools.get('chat_send').def.execute(
+      { agent: 'tester', image_paths: files },
+      { agent: h.agents.get('child-1'), signal: new AbortController().signal },
+    ),
+    /1 through 10/,
+  )
+  assert.deepEqual((await h.state('root-1')).body.messages, [])
+  assert.equal(h.sends.length, 0)
+
+  const images = Array.from({ length: 11 }, (_value, index) => ({
+    data: PNG_1X1.toString('base64'),
+    mediaType: 'image/png',
+    name: `photo-${index}.png`,
+  }))
+  const route = await h.post({ sessionId: 'root-1', targetId: 'child-2', text: '', images })
+  assert.equal(route.status, 400)
+  assert.match(route.body.error, /at most 10 images/)
+  assert.deepEqual((await h.state('root-1')).body.messages, [])
+})
+
+test('image_path and image_paths together are refused', async () => {
+  const h = makeHarness({ attachments: makeAttachmentStore() })
+  const file = imageFile('single.png', PNG_1X1)
+  await assert.rejects(
+    h.tools.get('chat_post').def.execute(
+      { message: 'ambiguous', image_path: file, image_paths: [file] },
+      { agent: h.agents.get('child-1'), signal: new AbortController().signal },
+    ),
+    /either `image_paths` or `image_path`, not both/,
+  )
+  assert.deepEqual((await h.state('root-1')).body.messages, [])
+})
+
+test('legacy single-image room files load as images and are written back as images only', async () => {
+  const store = makeAttachmentStore()
+  const ref = await store.saveImage({ data: new Uint8Array(PNG_1X1), mediaType: 'image/png', name: 'legacy.png' })
+  const home = join(TEST_ROOT, 'seed-legacy-image')
+  mkdirSync(roomDirOf(home), { recursive: true, mode: 0o700 })
+  writeFileSync(roomFileOf(home, 'root-1'), JSON.stringify({
+    version: 1,
+    savedAt: 1,
+    messages: [{
+      id: 'm1', time: 1, from: 'child-1', fromName: 'worker', text: 'old image',
+      to: 'root-1', toName: 'lead', delivery: 'delivered', image: ref,
+    }],
+  }), 'utf8')
+
+  const h = makeHarness({ home, attachments: store })
+  const state = await h.state('root-1')
+  assert.equal(state.body.messages[0].images.length, 1)
+  assert.equal(state.body.messages[0].image.attachmentId, ref.attachmentId)
+  const viewed = await h.read(h.agents.get('child-1'))
+  assert.equal(viewed[0].images[0].attachmentId, ref.attachmentId)
+  assert.equal((await h.image('root-1', ref.attachmentId)).status, 200)
+
+  await h.tools.get('chat_post').def.execute(
+    { message: 'after legacy' },
+    { agent: h.agents.get('child-1'), signal: new AbortController().signal },
+  )
+  await sleep(400)
+  const payload = JSON.parse(readFileSync(roomFileOf(home, 'root-1'), 'utf8'))
+  assert.equal(payload.messages[0].images.length, 1)
+  assert.equal(payload.messages[0].image, undefined)
+})
+
+test('send route handles a ~8MB base64 body without a stack overflow', async () => {
+  const h = makeHarness({ attachments: makeAttachmentStore() })
+  const big = Buffer.alloc(6 * 1024 * 1024)
+  big[0] = 0xff
+  big[1] = 0xd8
+  big[2] = 0xff
+  const data = big.toString('base64')
+  assert.ok(data.length > 8 * 1024 * 1024 - 1024 * 1024)
+  const result = await h.post({
+    sessionId: 'root-1',
+    targetId: 'child-2',
+    text: '',
+    image: { data, mediaType: 'image/jpeg', name: 'big-photo.jpg' },
+  })
+  assert.equal(result.status, 200)
+  assert.equal(result.body.ok, true)
+  const message = (await h.state('root-1')).body.messages[0]
+  assert.equal(message.images.length, 1)
+  assert.equal(message.images[0].bytes, big.byteLength)
+  assert.equal(message.images[0].name, 'big-photo.jpg')
+})
+
+test('route rejects a batch over the deployment aggregate byte limit', async () => {
+  const store = makeAttachmentStore()
+  store.imageLimits.maxMessageImageBytes = 100
+  const h = makeHarness({ attachments: store })
+  const images = [0, 1].map((index) => ({
+    data: PNG_1X1.toString('base64'),
+    mediaType: 'image/png',
+    name: `over-${index}.png`,
+  }))
+  const result = await h.post({ sessionId: 'root-1', targetId: 'child-2', text: '', images })
+  assert.equal(result.status, 400)
+  assert.match(result.body.error, /图片总大小超出限制/)
+  assert.deepEqual((await h.state('root-1')).body.messages, [])
+  assert.equal(h.sends.length, 0)
+})
+
+test('tool accepts 10 image paths in one message', async () => {
+  const h = makeHarness({ attachments: makeAttachmentStore() })
+  const files = Array.from({ length: 10 }, (_value, index) => imageFile(`batch-${index}.png`, PNG_1X1))
+  const result = await h.tools.get('chat_post').def.execute(
+    { image_paths: files },
+    { agent: h.agents.get('child-1'), signal: new AbortController().signal },
+  )
+  assert.equal(result.delivered, true)
+  assert.equal(result.imageDelivered, true)
+  assert.equal(result.imageIds.length, 10)
+  assert.equal(result.imageId, undefined)
+  assert.equal(h.inbox.length, 1)
+  assert.equal(h.inbox[0].m.content.length, 11) // 10 images + the notice text
+  assert.equal(h.inbox[0].m.content[10].type, 'text')
+  const message = (await h.state('root-1')).body.messages[0]
+  assert.equal(message.images.length, 10)
+  assert.equal(message.text, '')
+})
+
+test('the route refuses both images and the legacy image alias', async () => {
+  const h = makeHarness({ attachments: makeAttachmentStore() })
+  const upload = { data: PNG_1X1.toString('base64'), mediaType: 'image/png' }
+  const result = await h.post({
+    sessionId: 'root-1',
+    targetId: 'child-2',
+    text: '',
+    image: upload,
+    images: [upload],
+  })
+  assert.equal(result.status, 400)
+  assert.match(result.body.error, /either `images` or `image`, not both/)
+  assert.deepEqual((await h.state('root-1')).body.messages, [])
+})
+
+test('multi-image route handles a ~8MB base64 body without a stack overflow', async () => {
+  const h = makeHarness({ attachments: makeAttachmentStore() })
+  const part = Buffer.alloc(1536 * 1024)
+  part[0] = 0xff
+  part[1] = 0xd8
+  part[2] = 0xff
+  const data = part.toString('base64')
+  assert.equal(data.length, 2 * 1024 * 1024)
+  const images = Array.from({ length: 4 }, (_value, index) => ({
+    data,
+    mediaType: 'image/jpeg',
+    name: `big-${index + 1}.jpg`,
+  }))
+  const result = await h.post({ sessionId: 'root-1', targetId: 'child-2', text: '', images })
+  assert.equal(result.status, 200)
+  assert.equal(result.body.ok, true)
+  assert.equal(result.body.imageIds.length, 4)
+  const message = (await h.state('root-1')).body.messages[0]
+  assert.equal(message.images.length, 4)
+  assert.deepEqual(message.images.map((image) => image.bytes), [part.byteLength, part.byteLength, part.byteLength, part.byteLength])
 })
