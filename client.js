@@ -32,6 +32,16 @@ window.__ModuleLoader__.load({
       rootOffline: '根代理当前未加载：这条消息可能只被记录，不会送达。',
       error: '连接失败：{message}',
       sendFailed: '发送失败：{message}',
+      addImage: '图片',
+      removeImage: '移除图片',
+      image: '图片',
+      imageLoadFailed: '图片加载失败',
+      imageUnsupported: '仅支持 PNG / JPEG / WebP / GIF 图片',
+      imageReadFailed: '读取图片失败',
+      imageLimit: '每条消息最多 10 张图片，已忽略多余',
+      imageTooLarge: '图片过大（最大 20MB）',
+      imageTotalTooLarge: '图片总大小超出限制',
+      preparing: '处理图片…',
       openAria: '打开子代理群聊',
       openAriaWithUnread: '打开子代理群聊，{count} 条未读',
     }
@@ -56,6 +66,16 @@ window.__ModuleLoader__.load({
       rootOffline: 'The root agent is not loaded: this message may only be recorded, not delivered.',
       error: 'Request failed: {message}',
       sendFailed: 'Send failed: {message}',
+      addImage: 'Image',
+      removeImage: 'Remove image',
+      image: 'Image',
+      imageLoadFailed: 'Image failed to load',
+      imageUnsupported: 'Only PNG / JPEG / WebP / GIF images are supported',
+      imageReadFailed: 'Could not read the image',
+      imageLimit: 'At most 10 images per message; extra files were ignored',
+      imageTooLarge: 'Image is too large (20MB maximum)',
+      imageTotalTooLarge: 'The total image size exceeds the limit',
+      preparing: 'Preparing images…',
       openAria: 'Open subagent chat',
       openAriaWithUnread: 'Open subagent chat, {count} unread',
     }
@@ -98,6 +118,25 @@ window.__ModuleLoader__.load({
       '.scs-warn{color:var(--dsw-alias-state-warn-primary)}',
       '.scs-bubble{padding:7px 10px;border-radius:10px;background:var(--dsw-alias-bg-layer-2);white-space:pre-wrap;word-break:break-word;max-width:100%;overflow-wrap:anywhere}',
       '.scs-row[data-mine="true"] .scs-bubble{background:color-mix(in srgb, var(--dsw-alias-brand-primary) 16%, transparent)}',
+      '.scs-img{display:block;max-width:100%;max-height:220px;border-radius:8px;object-fit:contain;background:color-mix(in srgb, var(--dsw-alias-label-primary) 6%, transparent)}',
+      '.scs-imgFail{display:block;color:var(--dsw-alias-label-secondary);font-size:11px;font-style:italic}',
+      '.scs-img+.scs-text,.scs-imgs+.scs-text{margin-top:6px}',
+      '.scs-imgs{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:4px;max-width:100%;width:280px}',
+      '.scs-gridImg{display:block;width:100%;height:150px;max-height:150px;border-radius:6px;object-fit:cover;background:color-mix(in srgb, var(--dsw-alias-label-primary) 6%, transparent)}',
+      '.scs-imgsCompact .scs-gridImg{height:120px;max-height:120px}',
+      '.scs-attachments{display:flex;flex-wrap:wrap;gap:6px;padding:2px 0}',
+      '.scs-attach{position:relative;display:flex;flex-direction:column;align-items:center;gap:2px;width:56px}',
+      '.scs-thumb{width:56px;height:56px;object-fit:cover;border-radius:6px;border:0.5px solid var(--dsw-alias-border-l1)}',
+      '.scs-attachName{max-width:56px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--dsw-alias-label-secondary);font-size:10px}',
+      '.scs-attachRemove{position:absolute;top:-5px;right:-5px;width:18px;height:18px;border:0;border-radius:50%;background:var(--dsw-alias-bg-overlay);color:var(--dsw-alias-label-secondary);font-size:13px;line-height:18px;cursor:pointer;box-shadow:0 1px 3px rgba(0,0,0,.25)}',
+      '.scs-attachRemove:hover{color:var(--dsw-alias-label-primary)}',
+      '.scs-attachRemove:disabled{opacity:.45;cursor:default}',
+      '.scs-attachRemove:focus-visible{outline:2px solid var(--dsw-alias-brand-primary);outline-offset:1px}',
+      '.scs-imageBtn{flex:none;height:26px;padding:0 8px;border:0.5px solid var(--dsw-alias-border-l1);border-radius:6px;background:transparent;color:var(--dsw-alias-label-secondary);font:inherit;font-size:12px;cursor:pointer}',
+      '.scs-imageBtn:hover{background:color-mix(in srgb, var(--dsw-alias-label-primary) 8%, transparent);color:var(--dsw-alias-label-primary)}',
+      '.scs-imageBtn:focus-visible{outline:2px solid var(--dsw-alias-brand-primary);outline-offset:1px}',
+      '.scs-imageBtn:disabled{opacity:.45;cursor:default}',
+      '.scs-fileInput{display:none}',
       '.scs-compose{display:flex;flex-direction:column;gap:6px;padding:8px;border-top:0.5px solid var(--dsw-alias-border-l1);background:var(--dsw-alias-bg-layer-1)}',
       '.scs-target{height:26px;border:0.5px solid var(--dsw-alias-border-l1);border-radius:6px;background:var(--dsw-alias-bg-base);color:var(--dsw-alias-label-primary);font:inherit;font-size:12px;padding:0 6px}',
       '.scs-input{resize:none;border:0.5px solid var(--dsw-alias-border-l1);border-radius:8px;background:var(--dsw-alias-bg-base);color:var(--dsw-alias-label-primary);font:inherit;font-size:13px;line-height:1.45;padding:6px 8px;min-height:56px;max-height:140px}',
@@ -261,6 +300,221 @@ window.__ModuleLoader__.load({
       return `${path}?${query}`
     }
 
+    const IMAGE_ACCEPT = 'image/png,image/jpeg,image/webp,image/gif'
+    const IMAGE_MEDIA_TYPES = ['image/png', 'image/jpeg', 'image/webp', 'image/gif']
+    const IMAGE_EXTENSION_TYPES = {
+      png: 'image/png',
+      jpg: 'image/jpeg',
+      jpeg: 'image/jpeg',
+      webp: 'image/webp',
+      gif: 'image/gif',
+    }
+    const MAX_IMAGES = 10
+    const MAX_UPLOAD_BYTES = 20 * 1024 * 1024
+    const MAX_BODY_BASE64 = 8 * 1024 * 1024
+    // Reserve room for the JSON envelope and the fields around the base64 payloads.
+    const BODY_HEADROOM = 64 * 1024
+    const PER_IMAGE_DOWNSAMPLE_BYTES = 1.5 * 1024 * 1024
+    // The whole batch is encoded at the first level that fits the body budget.
+    const UPLOAD_LEVELS = [
+      { edge: 1600, quality: 0.85 },
+      { edge: 1280, quality: 0.7 },
+      { edge: 1024, quality: 0.55 },
+    ]
+
+    /** The media type of a picked file: its browser type, else its extension. */
+    function imageTypeOfFile(file) {
+      if (IMAGE_MEDIA_TYPES.includes(file.type)) return file.type
+      const dot = file.name.lastIndexOf('.')
+      if (dot < 0) return undefined
+      return IMAGE_EXTENSION_TYPES[file.name.slice(dot + 1).toLowerCase()]
+    }
+
+    /** Tag one image failure so the batch fallback can tell limits from encode faults. */
+    function imageError(message, code) {
+      const error = new Error(message)
+      error.code = code
+      return error
+    }
+
+    function readDataUrl(blob) {
+      return new Promise((resolve, reject) => {
+        const reader = new FileReader()
+        reader.onload = () => resolve(typeof reader.result === 'string' ? reader.result : '')
+        reader.onerror = () => reject(reader.error ?? new Error('could not read the image'))
+        reader.readAsDataURL(blob)
+      })
+    }
+
+    /** The base64 payload of one data URL, or the empty string for a malformed one. */
+    function dataUrlBase64(dataUrl) {
+      const comma = dataUrl.indexOf(',')
+      return comma < 0 ? '' : dataUrl.slice(comma + 1)
+    }
+
+    function loadImageElement(url) {
+      return new Promise((resolve, reject) => {
+        const image = new Image()
+        image.onload = () => resolve(image)
+        image.onerror = () => reject(new Error('could not decode the image'))
+        image.src = url
+      })
+    }
+
+    function canvasToBlob(canvas, mediaType, quality) {
+      return new Promise((resolve) => canvas.toBlob((blob) => resolve(blob), mediaType, quality))
+    }
+
+    /** Whether the drawn raster contains a transparent pixel. */
+    function canvasHasAlpha(context, width, height) {
+      try {
+        const pixels = context.getImageData(0, 0, width, height).data
+        for (let index = 3; index < pixels.length; index += 4) {
+          if (pixels[index] < 255) return true
+        }
+        return false
+      } catch {
+        // A read failure is conservative: keep PNG so no transparency is lost.
+        return true
+      }
+    }
+
+    /** Release a decoded source's canvas memory as soon as it is no longer needed. */
+    function releaseSource(source) {
+      if (source === undefined || source.canvas === undefined) return
+      source.canvas.width = 0
+      source.canvas.height = 0
+    }
+
+    /**
+     * Decode one picked file once and keep a <=1600px canvas as the re-encoding
+     * source. GIFs stay byte-for-byte because a canvas would drop animation.
+     */
+    async function prepareImageSource(file, t) {
+      const mediaType = imageTypeOfFile(file)
+      if (mediaType === undefined) throw new Error(t('imageUnsupported'))
+      const name = file.name
+      if (mediaType === 'image/gif') {
+        if (file.size > MAX_UPLOAD_BYTES) throw new Error(t('imageTooLarge'))
+        return { kind: 'gif', key: `${Date.now()}-${Math.random()}`, name, mediaType, file }
+      }
+      const objectUrl = URL.createObjectURL(file)
+      try {
+        let image
+        try {
+          image = await loadImageElement(objectUrl)
+        } catch {
+          throw new Error(t('imageReadFailed'))
+        }
+        const width = image.naturalWidth || image.width
+        const height = image.naturalHeight || image.height
+        if (width < 1 || height < 1) throw new Error(t('imageReadFailed'))
+        const edge = UPLOAD_LEVELS[0].edge
+        const scale = Math.min(1, edge / Math.max(width, height))
+        const canvasWidth = Math.max(1, Math.round(width * scale))
+        const canvasHeight = Math.max(1, Math.round(height * scale))
+        const canvas = document.createElement('canvas')
+        canvas.width = canvasWidth
+        canvas.height = canvasHeight
+        const context = canvas.getContext('2d')
+        if (context === null) throw new Error(t('imageReadFailed'))
+        context.drawImage(image, 0, 0, canvasWidth, canvasHeight)
+        const hasAlpha = mediaType === 'image/jpeg' ? false : canvasHasAlpha(context, canvasWidth, canvasHeight)
+        return {
+          kind: 'image',
+          key: `${Date.now()}-${Math.random()}`,
+          name,
+          mediaType,
+          file,
+          width,
+          height,
+          canvas,
+          canvasWidth,
+          canvasHeight,
+          hasAlpha,
+        }
+      } finally {
+        URL.revokeObjectURL(objectUrl)
+      }
+    }
+
+    /** Encode one source's original bytes, used when downsampling is unavailable. */
+    async function encodeOriginalSource(source, t) {
+      if (source.file.size > MAX_UPLOAD_BYTES) throw imageError(t('imageTooLarge'), 'IMAGE_TOO_LARGE')
+      const dataUrl = await readDataUrl(source.file)
+      const data = dataUrlBase64(dataUrl)
+      if (data === '') throw imageError(t('imageReadFailed'), 'IMAGE_ENCODE_FAILED')
+      return {
+        data,
+        preview: dataUrl,
+        mediaType: source.mediaType,
+        bytes: source.file.size,
+      }
+    }
+
+    /**
+     * Encode one source at one quality/size level. Level 0 keeps a small
+     * already-conforming file untouched; every other path re-encodes.
+     */
+    async function encodeImageSource(source, level, t) {
+      if (source.kind === 'gif') return encodeOriginalSource(source, t)
+      const settings = UPLOAD_LEVELS[level]
+      if (level === 0 && source.file.size <= PER_IMAGE_DOWNSAMPLE_BYTES
+        && source.width <= settings.edge && source.height <= settings.edge) {
+        return encodeOriginalSource(source, t)
+      }
+      const scale = Math.min(1, settings.edge / Math.max(source.width, source.height))
+      const width = Math.max(1, Math.round(source.width * scale))
+      const height = Math.max(1, Math.round(source.height * scale))
+      const canvas = document.createElement('canvas')
+      canvas.width = width
+      canvas.height = height
+      try {
+        const context = canvas.getContext('2d')
+        if (context === null) throw imageError(t('imageReadFailed'), 'IMAGE_ENCODE_FAILED')
+        // Draw from the ≤1600px canvas, not the full-resolution source, so a
+        // 12MP photo is decoded into memory only once.
+        context.drawImage(source.canvas, 0, 0, width, height)
+        const mediaType = source.hasAlpha ? 'image/png' : 'image/jpeg'
+        const blob = await canvasToBlob(canvas, mediaType, settings.quality)
+        if (blob === null || blob.size === 0) {
+          throw imageError(t('imageReadFailed'), 'IMAGE_ENCODE_FAILED')
+        }
+        if (blob.size > MAX_UPLOAD_BYTES) throw imageError(t('imageTooLarge'), 'IMAGE_TOO_LARGE')
+        const dataUrl = await readDataUrl(blob)
+        const data = dataUrlBase64(dataUrl)
+        if (data === '') throw imageError(t('imageReadFailed'), 'IMAGE_ENCODE_FAILED')
+        return { data, preview: dataUrl, mediaType, bytes: blob.size }
+      } finally {
+        canvas.width = 0
+        canvas.height = 0
+      }
+    }
+
+    /**
+     * Encode every source at one level. A canvas/encode fault falls back to the
+     * original file bytes; a budget or size limit is never hidden by fallback.
+     */
+    async function encodeImageBatch(sources, level, t) {
+      const encoded = []
+      let total = 0
+      for (const source of sources) {
+        let image
+        try {
+          image = await encodeImageSource(source, level, t)
+        } catch (error) {
+          if (error?.code === 'IMAGE_TOO_LARGE' || source.kind === 'gif') throw error
+          image = await encodeOriginalSource(source, t)
+        }
+        total += image.data.length
+        if (total > MAX_BODY_BASE64 - BODY_HEADROOM) {
+          throw imageError(t('imageTotalTooLarge'), 'IMAGE_TOTAL_TOO_LARGE')
+        }
+        encoded.push({ key: source.key, name: source.name, ...image })
+      }
+      return encoded
+    }
+
     /** One request with a client-side deadline covering headers and body. */
     async function requestJson(url, options, timeoutMs) {
       const controller = new AbortController()
@@ -289,19 +543,66 @@ window.__ModuleLoader__.load({
       return body
     }
 
-    async function postMessage(sessionId, targetId, text) {
+    async function postMessage(sessionId, targetId, text, images) {
+      const payload = { sessionId, targetId, text }
+      if (images !== undefined && images.length > 0) {
+        payload.images = images.map((image) => ({
+          data: image.data,
+          mediaType: image.mediaType,
+          name: image.name,
+        }))
+      }
       const { response, body } = await requestJson(
         '/api/session-chat.send',
         {
           method: 'POST',
           credentials: 'same-origin',
           headers: { 'content-type': 'application/json', accept: 'application/json' },
-          body: JSON.stringify({ sessionId, targetId, text }),
+          body: JSON.stringify(payload),
         },
         20000,
       )
       if (!response.ok || body?.ok !== true) throw new Error(body?.error ?? `HTTP ${response.status}`)
       return body
+    }
+
+    /** One image in a bubble; a failed load falls back to text instead of a broken icon. */
+    function MessageImage({ image, rootId, t, className }) {
+      const [failed, setFailed] = React.useState(false)
+      if (failed) return h('span', { className: 'scs-imgFail' }, t('imageLoadFailed'))
+      return h('img', {
+        className: className ?? 'scs-img',
+        src: withQuery('/api/session-chat.image', { rootId, id: image.attachmentId }),
+        alt: image.name ?? t('image'),
+        loading: 'lazy',
+        onError: () => setFailed(true),
+      })
+    }
+
+    /** A single image keeps the old layout; 2–10 use a two-column grid. */
+    function MessageImages({ images, rootId, t }) {
+      if (images.length === 1) return h(MessageImage, { image: images[0], rootId, t, className: 'scs-img' })
+      const compact = images.length >= 5
+      return h(
+        'div',
+        { className: compact ? 'scs-imgs scs-imgsCompact' : 'scs-imgs' },
+        images.map((image, index) => h(MessageImage, {
+          key: `${image.attachmentId}-${index}`,
+          image,
+          rootId,
+          t,
+          className: 'scs-gridImg',
+        })),
+      )
+    }
+
+    /** The message's image refs, accepting both the multi-image and legacy shapes. */
+    function imagesOfMessage(message) {
+      const list = Array.isArray(message.images)
+        ? message.images
+        : (message.image === null || message.image === undefined ? [] : [message.image])
+      return list.filter((image) =>
+        image !== null && typeof image === 'object' && typeof image.attachmentId === 'string')
     }
 
     function MessageRow({ message, t, rootId }) {
@@ -312,6 +613,7 @@ window.__ModuleLoader__.load({
       const who = directed
         ? `${message.from === 'human' ? t('you') : message.fromName} → ${message.toName ?? message.to}`
         : message.fromName
+      const images = imagesOfMessage(message)
       return h(
         'div',
         { className: 'scs-row', 'data-mine': mine ? 'true' : 'false' },
@@ -328,7 +630,12 @@ window.__ModuleLoader__.load({
                 ? h('span', null, t('pending'))
                 : null,
         ),
-        h('div', { className: 'scs-bubble' }, message.text),
+        h(
+          'div',
+          { className: 'scs-bubble' },
+          images.length === 0 ? null : h(MessageImages, { images, rootId, t }),
+          message.text === '' ? null : h('div', { className: 'scs-text' }, message.text),
+        ),
       )
     }
 
@@ -354,6 +661,8 @@ window.__ModuleLoader__.load({
       const [data, setData] = React.useState(null)
       const [error, setError] = React.useState(undefined)
       const [draft, setDraft] = React.useState('')
+      const [attachments, setAttachments] = React.useState([])
+      const [preparing, setPreparing] = React.useState(false)
       const [target, setTarget] = React.useState('')
       const [targetLost, setTargetLost] = React.useState(false)
       const [sending, setSending] = React.useState(false)
@@ -363,6 +672,8 @@ window.__ModuleLoader__.load({
       const [frame, setFrame] = React.useState(() => savedFrame())
       const listRef = React.useRef(null)
       const inputRef = React.useRef(null)
+      const fileInputRef = React.useRef(null)
+      const sourcesRef = React.useRef([])
       const triggerRef = React.useRef(null)
       const windowRef = React.useRef(null)
       const openRef = React.useRef(false)
@@ -558,15 +869,97 @@ window.__ModuleLoader__.load({
         return () => endResize()
       }, [open, endResize])
 
+      // Free decoded canvases when the Session view unmounts.
+      React.useEffect(() => () => {
+        for (const source of sourcesRef.current) releaseSource(source)
+        sourcesRef.current = []
+      }, [])
+
+      const removeAttachment = (key) => {
+        if (preparing || sending) return
+        const source = sourcesRef.current.find((entry) => entry.key === key)
+        releaseSource(source)
+        sourcesRef.current = sourcesRef.current.filter((entry) => entry.key !== key)
+        setAttachments((current) => current.filter((entry) => entry.key !== key))
+        setSendError(undefined)
+      }
+
+      /**
+       * Decode, downscale, and budget the selected files. The whole batch is
+       * encoded at level 0 first, then at progressively lower quality/size
+       * levels until the base64 body fits; if none fits, the new files are
+       * dropped and the previous selection stays untouched.
+       */
+      const addImages = async (files) => {
+        if (sending) return
+        const slots = MAX_IMAGES - sourcesRef.current.length
+        if (slots <= 0) {
+          setSendError(t('imageLimit'))
+          return
+        }
+        const accepted = files.slice(0, slots)
+        if (files.length > slots) setSendError(t('imageLimit'))
+        setPreparing(true)
+        const added = []
+        let fileFailed = false
+        try {
+          for (const file of accepted) {
+            try {
+              added.push(await prepareImageSource(file, t))
+            } catch (failure) {
+              fileFailed = true
+              setSendError(messageOf(failure))
+            }
+          }
+          if (added.length === 0) return
+          const candidates = [...sourcesRef.current, ...added]
+          let encoded
+          let failure
+          for (let level = 0; level < UPLOAD_LEVELS.length; level += 1) {
+            try {
+              encoded = await encodeImageBatch(candidates, level, t)
+              break
+            } catch (error) {
+              failure = error
+            }
+          }
+          if (encoded === undefined) {
+            for (const source of added) releaseSource(source)
+            setSendError(failure === undefined ? t('imageReadFailed') : messageOf(failure))
+            return
+          }
+          sourcesRef.current = candidates
+          setAttachments(encoded)
+          if (files.length <= slots && !fileFailed) setSendError(undefined)
+        } finally {
+          setPreparing(false)
+        }
+      }
+
+      const pickImages = (event) => {
+        const files = event.target.files ? Array.from(event.target.files) : []
+        // Clearing lets the same file be picked again after removal.
+        event.target.value = ''
+        if (files.length > 0) void addImages(files)
+      }
+
       const send = async () => {
         const text = draft.trim()
-        if (text === '' || target === '' || sending) return
+        if (preparing || sending || target === '' || (text === '' && attachments.length === 0)) return
+        const totalBase64 = attachments.reduce((sum, image) => sum + image.data.length, 0)
+        if (attachments.length > MAX_IMAGES || totalBase64 > MAX_BODY_BASE64 - BODY_HEADROOM) {
+          setSendError(t('imageTotalTooLarge'))
+          return
+        }
         setSending(true)
         setSendError(undefined)
         setSendNotice(undefined)
         try {
-          const result = await postMessage(sessionId, target, text)
+          const result = await postMessage(sessionId, target, text, attachments)
           setDraft('')
+          for (const source of sourcesRef.current) releaseSource(source)
+          sourcesRef.current = []
+          setAttachments([])
           if (result?.delivered === false) setSendNotice(t('recordedOnly'))
           await load()
         } catch (failure) {
@@ -698,9 +1091,57 @@ window.__ModuleLoader__.load({
               send()
             },
           }),
+          attachments.length === 0
+            ? null
+            : h(
+                'div',
+                { className: 'scs-attachments' },
+                attachments.map((attachment) =>
+                  h(
+                    'div',
+                    { className: 'scs-attach', key: attachment.key },
+                    h('img', { className: 'scs-thumb', src: attachment.preview, alt: attachment.name }),
+                    h('span', { className: 'scs-attachName', title: attachment.name }, attachment.name),
+                    h(
+                      'button',
+                      {
+                        type: 'button',
+                        className: 'scs-attachRemove',
+                        'aria-label': t('removeImage'),
+                        title: t('removeImage'),
+                        disabled: preparing || sending,
+                        onClick: () => removeAttachment(attachment.key),
+                      },
+                      '×',
+                    ),
+                  ),
+                ),
+              ),
           h(
             'div',
             { className: 'scs-actions' },
+            h(
+              'button',
+              {
+                type: 'button',
+                className: 'scs-imageBtn',
+                'aria-label': t('addImage'),
+                title: t('addImage'),
+                disabled: sending || preparing,
+                onClick: () => fileInputRef.current?.click(),
+              },
+              t('addImage'),
+            ),
+            h('input', {
+              ref: fileInputRef,
+              type: 'file',
+              className: 'scs-fileInput',
+              accept: IMAGE_ACCEPT,
+              multiple: true,
+              tabIndex: -1,
+              onChange: pickImages,
+            }),
+            preparing ? h('span', { className: 'scs-hint' }, t('preparing')) : null,
             sendNotice === undefined ? null : h('span', { className: 'scs-hint' }, sendNotice),
             sendError === undefined
               ? null
@@ -710,7 +1151,7 @@ window.__ModuleLoader__.load({
               {
                 type: 'button',
                 className: 'scs-send',
-                disabled: sending || draft.trim() === '' || target === '',
+                disabled: sending || preparing || (draft.trim() === '' && attachments.length === 0) || target === '',
                 onClick: send,
               },
               t(sending ? 'sending' : 'send'),
