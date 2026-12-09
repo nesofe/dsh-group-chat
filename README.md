@@ -33,6 +33,14 @@ Each root-sent bubble carries its delivery state: "待送达" while the child
 acknowledges, "未送达，仅记录" when neither the root nor the target was loaded,
 and "发送失败" when the inbox rejected it.
 
+The open window can be resized like a desktop window: drag any of the four
+edges or four corners (the matching resize cursor appears on hover). The edge
+opposite the dragged one stays fixed, the window never leaves the viewport,
+stops at 320×260, and a viewport smaller than that shrinks to fit. The first
+drag pins explicit `left`/`top`/`width`/`height`; the size lives only in page
+memory, so a refresh restores the default 380 px wide placement. Dragging a
+border never changes clicks inside the window.
+
 Child Sessions have no window: a chat message arrives in the recipient's
 conversation as a normal wake-up message. Every chat-delivered message carries a
 reply directive, because a normal turn answer stays inside the recipient's own
@@ -93,6 +101,9 @@ Set these on the `dsh-group-chat` row of the profile patch:
   retryable error instead of being recorded into a room nobody reads.
 - Messages are text only, capped at 8000 characters, and only the newest
   `maxMessages` per root are retained.
+- The window size is not persisted: it is kept in memory for the current page
+  (including closing and reopening the window) and a refresh restores the
+  right/bottom default. Resizing is pointer-only; there is no keyboard resize.
 - The browser routes are exact `/api` routes and admit the session owner only.
 
 ## Manual smoke
@@ -125,3 +136,9 @@ Host-side pure logic, not the real agent loop.
     "未送达，仅记录" / "recorded only"; `failed` and `recorded` are unchanged.
 11. Check two root Sessions do not see each other's rooms, a narrow viewport
     still fits the window, and Escape closes it and returns focus to the button.
+12. Resize the window: hover all four edges and four corners (eight resize
+    cursors) and drag each one. The opposite edge stays put; width/height stop
+    at 320×260 and at 20 px from the viewport; dragging far outside keeps the
+    window clamped inside the viewport; the page text is not selected while
+    dragging; and after resizing, sending, list scrolling, and Escape/focus all
+    still work. A refresh restores the default right/bottom size.
