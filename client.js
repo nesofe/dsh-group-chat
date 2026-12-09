@@ -176,6 +176,68 @@ window.__ModuleLoader__.load({
       return { left: horizontal.position, top: vertical.position, width: horizontal.size, height: vertical.size }
     }
 
+    const WINDOW_SIZE_STORAGE_KEY = 'dsh-group-chat/window-size/v1'
+
+    function isUsableSize(value) {
+      return typeof value === 'number' && Number.isFinite(value) && value > 0
+    }
+
+    function readSavedSize() {
+      let raw
+      try {
+        raw = window.localStorage.getItem(WINDOW_SIZE_STORAGE_KEY)
+      } catch {
+        return null
+      }
+      if (raw === null) return null
+      let parsed
+      try {
+        parsed = JSON.parse(raw)
+      } catch {
+        return null
+      }
+      const width = parsed?.width
+      const height = parsed?.height
+      if (!isUsableSize(width) || !isUsableSize(height)) return null
+      return { width, height }
+    }
+
+    /**
+     * Place a saved size at the bottom-right corner, clamped exactly like a
+     * resize would be: minimum 320×260, 20px from every viewport edge, and a
+     * narrow viewport wins over the minimum.
+     */
+    function fitSavedFrame(size, viewport) {
+      const viewWidth = Math.max(1, viewport.width)
+      const viewHeight = Math.max(1, viewport.height)
+      const maxWidth = Math.max(1, viewWidth - WINDOW_MARGIN * 2)
+      const maxHeight = Math.max(1, viewHeight - WINDOW_MARGIN * 2)
+      const width = clampNumber(size.width, Math.min(RESIZE_MIN_WIDTH, maxWidth), maxWidth)
+      const height = clampNumber(size.height, Math.min(RESIZE_MIN_HEIGHT, maxHeight), maxHeight)
+      return {
+        left: clampNumber(viewWidth - width - WINDOW_MARGIN, 0, Math.max(0, viewWidth - width)),
+        top: clampNumber(viewHeight - height - WINDOW_MARGIN, 0, Math.max(0, viewHeight - height)),
+        width,
+        height,
+      }
+    }
+
+    /** Initial explicit frame from localStorage; null means the CSS default. */
+    function savedFrame() {
+      const size = readSavedSize()
+      if (size === null) return null
+      return fitSavedFrame(size, { width: window.innerWidth, height: window.innerHeight })
+    }
+
+    function saveWindowSize(width, height) {
+      if (!isUsableSize(width) || !isUsableSize(height)) return
+      try {
+        window.localStorage.setItem(WINDOW_SIZE_STORAGE_KEY, JSON.stringify({ width, height }))
+      } catch (error) {
+        console.debug('[dsh-group-chat] could not save window size:', error)
+      }
+    }
+
     function fallbackT(key) {
       return key
     }
@@ -298,7 +360,7 @@ window.__ModuleLoader__.load({
       const [sendError, setSendError] = React.useState(undefined)
       const [sendNotice, setSendNotice] = React.useState(undefined)
       const [lastSeen, setLastSeen] = React.useState(() => Date.now())
-      const [frame, setFrame] = React.useState(null)
+      const [frame, setFrame] = React.useState(() => savedFrame())
       const listRef = React.useRef(null)
       const inputRef = React.useRef(null)
       const triggerRef = React.useRef(null)
@@ -324,9 +386,16 @@ window.__ModuleLoader__.load({
         }
         document.body.classList.remove('scs-dragging')
         const savedCursor = savedCursorRef.current
-        if (savedCursor === null) return
-        savedCursorRef.current = null
-        document.body.style.cursor = savedCursor
+        if (savedCursor !== null) {
+          savedCursorRef.current = null
+          document.body.style.cursor = savedCursor
+        }
+        // Only the size is persisted; the position always comes from the
+        // bottom-right anchor on the next page load. `lastFrame` is set
+        // synchronously on every pointer move, so it does not lag a React
+        // render that is still pending.
+        const current = drag.lastFrame ?? drag.start
+        saveWindowSize(current.width, current.height)
       }, [])
 
       const beginResize = (edge, event) => {
@@ -363,15 +432,15 @@ window.__ModuleLoader__.load({
         const drag = dragRef.current
         if (drag === null || event.pointerId !== drag.pointerId) return
         event.preventDefault()
-        setFrame(
-          resizeRect(
-            drag.start,
-            drag.edge,
-            event.clientX - drag.originX,
-            event.clientY - drag.originY,
-            { width: window.innerWidth, height: window.innerHeight },
-          ),
+        const next = resizeRect(
+          drag.start,
+          drag.edge,
+          event.clientX - drag.originX,
+          event.clientY - drag.originY,
+          { width: window.innerWidth, height: window.innerHeight },
         )
+        drag.lastFrame = next
+        setFrame(next)
       }
 
       React.useEffect(() => {
@@ -535,8 +604,9 @@ window.__ModuleLoader__.load({
           : null,
       )
 
-      // `frame` is null until the first resize, so the CSS right/bottom default
-      // placement stays authoritative; afterwards the explicit rect is.
+      // `frame` stays null until the first resize (or a saved size exists), so
+      // the CSS right/bottom default placement is authoritative; otherwise the
+      // explicit rect is.
       const windowStyle =
         frame === null
           ? undefined
@@ -548,6 +618,7 @@ window.__ModuleLoader__.load({
               width: frame.width,
               height: frame.height,
               maxWidth: 'none',
+              boxSizing: 'border-box',
             }
 
       const windowNode = h(

@@ -37,8 +37,9 @@ The open window can be resized like a desktop window: drag any of the four
 edges or four corners (the matching resize cursor appears on hover). The edge
 opposite the dragged one stays fixed, the window never leaves the viewport,
 stops at 320×260, and a viewport smaller than that shrinks to fit. The first
-drag pins explicit `left`/`top`/`width`/`height`; the size lives only in page
-memory, so a refresh restores the default 380 px wide placement. Dragging a
+drag pins explicit `left`/`top`/`width`/`height`; the size is saved to
+`localStorage` on release, so a refresh reopens the window at that size,
+anchored to the bottom-right (position itself is never stored). Dragging a
 border never changes clicks inside the window.
 
 Child Sessions have no window: a chat message arrives in the recipient's
@@ -101,9 +102,12 @@ Set these on the `dsh-group-chat` row of the profile patch:
   retryable error instead of being recorded into a room nobody reads.
 - Messages are text only, capped at 8000 characters, and only the newest
   `maxMessages` per root are retained.
-- The window size is not persisted: it is kept in memory for the current page
-  (including closing and reopening the window) and a refresh restores the
-  right/bottom default. Resizing is pointer-only; there is no keyboard resize.
+- The window size is persisted in `localStorage` under
+  `dsh-group-chat/window-size/v1` as `{width, height}`; position is not stored.
+  A refresh restores the size anchored to the bottom-right and clamps it to the
+  current viewport; an unreadable, corrupt, or unavailable value falls back to
+  the default placement, and clearing site data restores the default. Resizing
+  is pointer-only; there is no keyboard resize.
 - The browser routes are exact `/api` routes and admit the session owner only.
 
 ## Manual smoke
@@ -141,4 +145,7 @@ Host-side pure logic, not the real agent loop.
     at 320×260 and at 20 px from the viewport; dragging far outside keeps the
     window clamped inside the viewport; the page text is not selected while
     dragging; and after resizing, sending, list scrolling, and Escape/focus all
-    still work. A refresh restores the default right/bottom size.
+    still work. A refresh keeps the saved size (next item).
+13. Resize to a size different from the default, refresh the page: the window
+    reopens with that width/height anchored to the bottom-right. Clear the site
+    data and refresh: it falls back to the default right/bottom placement.
