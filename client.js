@@ -66,6 +66,20 @@ window.__ModuleLoader__.load({
       '.scs-trigger:focus-visible{outline:2px solid var(--dsw-alias-brand-primary);outline-offset:1px}',
       '.scs-badge{display:inline-flex;align-items:center;justify-content:center;min-width:16px;height:16px;padding:0 4px;border-radius:8px;font-size:10px;line-height:16px;font-variant-numeric:tabular-nums;color:var(--dsw-alias-brand-primary);background:color-mix(in srgb, var(--dsw-alias-brand-primary) 16%, transparent)}',
       '.scs-window{position:fixed;right:20px;bottom:20px;z-index:300;display:flex;flex-direction:column;width:380px;max-width:calc(100vw - 32px);height:min(520px, 72dvh);border:0.5px solid var(--dsw-alias-border-l2);border-radius:12px;background:var(--dsw-alias-bg-overlay);box-shadow:0 16px 48px rgba(0,0,0,.18);overflow:hidden;color:var(--dsw-alias-label-primary);font-size:13px;line-height:1.45}',
+      'body.scs-dragging,body.scs-dragging *{user-select:none!important;-webkit-user-select:none!important}',
+      'body.scs-dragging{touch-action:none}',
+      '.scs-resize{position:absolute;z-index:5;background:transparent;touch-action:none;user-select:none;-webkit-user-select:none}',
+      '.scs-resize-n,.scs-resize-s{left:12px;right:12px;height:7px}',
+      '.scs-resize-n{top:0;cursor:ns-resize}',
+      '.scs-resize-s{bottom:0;cursor:ns-resize}',
+      '.scs-resize-w,.scs-resize-e{top:12px;bottom:12px;width:7px}',
+      '.scs-resize-w{left:0;cursor:ew-resize}',
+      '.scs-resize-e{right:0;cursor:ew-resize}',
+      '.scs-resize-nw,.scs-resize-ne,.scs-resize-sw,.scs-resize-se{width:12px;height:12px}',
+      '.scs-resize-nw{top:0;left:0;cursor:nwse-resize}',
+      '.scs-resize-ne{top:0;right:0;cursor:nesw-resize}',
+      '.scs-resize-sw{bottom:0;left:0;cursor:nesw-resize}',
+      '.scs-resize-se{bottom:0;right:0;cursor:nwse-resize}',
       '.scs-head{display:flex;align-items:center;gap:8px;padding:10px 12px;border-bottom:0.5px solid var(--dsw-alias-border-l1);background:var(--dsw-alias-bg-layer-1)}',
       '.scs-headDot{flex:none;width:7px;height:7px;border-radius:50%;background:var(--dsw-alias-state-idle-primary)}',
       '.scs-headDot[data-running="true"]{background:var(--dsw-alias-state-success-primary)}',
@@ -95,6 +109,72 @@ window.__ModuleLoader__.load({
       '.scs-send:focus-visible{outline:2px solid var(--dsw-alias-brand-primary);outline-offset:2px}',
       '.scs-send:disabled{opacity:.45;cursor:default}',
     ].join('')
+
+    const RESIZE_MIN_WIDTH = 320
+    const RESIZE_MIN_HEIGHT = 260
+    const WINDOW_MARGIN = 20
+    // Edges first, corners last: corners win where they overlap.
+    const RESIZE_HANDLES = ['n', 's', 'e', 'w', 'nw', 'ne', 'sw', 'se']
+    const RESIZE_CURSOR = {
+      n: 'ns-resize',
+      s: 'ns-resize',
+      e: 'ew-resize',
+      w: 'ew-resize',
+      nw: 'nwse-resize',
+      se: 'nwse-resize',
+      ne: 'nesw-resize',
+      sw: 'nesw-resize',
+    }
+
+    function clampNumber(value, lower, upper) {
+      return Math.min(Math.max(value, lower), upper)
+    }
+
+    /**
+     * One axis of the resize math: the edge opposite the dragged one stays put,
+     * the dragged edge stops at the 20px viewport margin, and when that margin
+     * leaves less room than the minimum size the viewport wins so a narrow
+     * window degrades to "fit inside" instead of going negative.
+     */
+    function resizeAxis(startPosition, startSize, delta, viewportSize, minSize, margin, movingStartEdge) {
+      if (movingStartEdge) {
+        const fixed = startPosition + startSize
+        const lower = Math.min(margin, Math.max(0, fixed))
+        const upper = Math.max(lower, fixed - minSize)
+        const position = clampNumber(startPosition + delta, lower, upper)
+        return { position, size: Math.max(0, fixed - position) }
+      }
+      const endLimit = Math.max(0, viewportSize - margin)
+      const lower = Math.min(startPosition + minSize, endLimit)
+      const upper = Math.max(lower, endLimit)
+      const end = clampNumber(startPosition + startSize + delta, lower, upper)
+      return { position: startPosition, size: Math.max(0, end - startPosition) }
+    }
+
+    /**
+     * Pure resize math for all eight handles. Input: the rectangle captured on
+     * pointer-down, the dragged edge, the pointer delta and the viewport.
+     * Output: an explicit `left`/`top`/`width`/`height` rectangle inside the
+     * viewport.
+     */
+    function resizeRect(start, edge, deltaX, deltaY, viewport, options = {}) {
+      const minWidth = options.minWidth ?? RESIZE_MIN_WIDTH
+      const minHeight = options.minHeight ?? RESIZE_MIN_HEIGHT
+      const margin = options.margin ?? WINDOW_MARGIN
+      const viewWidth = Math.max(1, viewport.width)
+      const viewHeight = Math.max(1, viewport.height)
+      const horizontal = edge.includes('w')
+        ? resizeAxis(start.left, start.width, deltaX, viewWidth, minWidth, margin, true)
+        : edge.includes('e')
+          ? resizeAxis(start.left, start.width, deltaX, viewWidth, minWidth, margin, false)
+          : { position: start.left, size: start.width }
+      const vertical = edge.includes('n')
+        ? resizeAxis(start.top, start.height, deltaY, viewHeight, minHeight, margin, true)
+        : edge.includes('s')
+          ? resizeAxis(start.top, start.height, deltaY, viewHeight, minHeight, margin, false)
+          : { position: start.top, size: start.height }
+      return { left: horizontal.position, top: vertical.position, width: horizontal.size, height: vertical.size }
+    }
 
     function fallbackT(key) {
       return key
@@ -218,17 +298,96 @@ window.__ModuleLoader__.load({
       const [sendError, setSendError] = React.useState(undefined)
       const [sendNotice, setSendNotice] = React.useState(undefined)
       const [lastSeen, setLastSeen] = React.useState(() => Date.now())
+      const [frame, setFrame] = React.useState(null)
       const listRef = React.useRef(null)
       const inputRef = React.useRef(null)
       const triggerRef = React.useRef(null)
+      const windowRef = React.useRef(null)
       const openRef = React.useRef(false)
       openRef.current = open
+      const dragRef = React.useRef(null)
+      const savedCursorRef = React.useRef(null)
       const idBase = React.useId()
       const windowId = `${idBase}-window`
 
+      // Restore page-wide drag styles and drop pointer capture, at most once.
+      const endResize = React.useCallback(() => {
+        const drag = dragRef.current
+        if (drag === null) return
+        dragRef.current = null
+        try {
+          if (drag.target !== null && drag.target.hasPointerCapture?.(drag.pointerId)) {
+            drag.target.releasePointerCapture(drag.pointerId)
+          }
+        } catch {
+          // The handle can already be gone when the window closes mid-drag.
+        }
+        document.body.classList.remove('scs-dragging')
+        const savedCursor = savedCursorRef.current
+        if (savedCursor === null) return
+        savedCursorRef.current = null
+        document.body.style.cursor = savedCursor
+      }, [])
+
+      const beginResize = (edge, event) => {
+        if (dragRef.current !== null) return
+        if (event.pointerType === 'mouse' && event.button !== 0) return
+        const node = windowRef.current
+        if (node === null) return
+        // The first drag converts the CSS right/bottom placement into explicit
+        // coordinates; every later drag keeps using them.
+        const box = node.getBoundingClientRect()
+        dragRef.current = {
+          edge,
+          start: { left: box.left, top: box.top, width: box.width, height: box.height },
+          originX: event.clientX,
+          originY: event.clientY,
+          pointerId: event.pointerId,
+          target: event.currentTarget,
+        }
+        setFrame(dragRef.current.start)
+        event.preventDefault()
+        event.stopPropagation()
+        try {
+          event.currentTarget.setPointerCapture(event.pointerId)
+        } catch {
+          // Without capture the drag still works inside the window.
+        }
+        const body = document.body
+        savedCursorRef.current = body.style.cursor
+        body.classList.add('scs-dragging')
+        body.style.cursor = RESIZE_CURSOR[edge] ?? 'default'
+      }
+
+      const moveResize = (event) => {
+        const drag = dragRef.current
+        if (drag === null || event.pointerId !== drag.pointerId) return
+        event.preventDefault()
+        setFrame(
+          resizeRect(
+            drag.start,
+            drag.edge,
+            event.clientX - drag.originX,
+            event.clientY - drag.originY,
+            { width: window.innerWidth, height: window.innerHeight },
+          ),
+        )
+      }
+
+      React.useEffect(() => {
+        console.debug('[dsh-group-chat] mounted', String(sessionId))
+        return () => console.debug('[dsh-group-chat] unmounted', String(sessionId))
+      }, [sessionId])
+
+      const lastStateRef = React.useRef('')
       const load = React.useCallback(async () => {
         try {
           const next = await fetchState(sessionId)
+          const encoded = JSON.stringify(next)
+          if (encoded !== lastStateRef.current) {
+            lastStateRef.current = encoded
+            console.debug('[dsh-group-chat] state', encoded)
+          }
           setData(next)
           setError(undefined)
           return next
@@ -323,6 +482,13 @@ window.__ModuleLoader__.load({
         return () => document.removeEventListener('keydown', onKeyDown)
       }, [open])
 
+      // Escape (or any other close) during a drag must not leave the page with
+      // `user-select:none` or a stuck resize cursor.
+      React.useEffect(() => {
+        if (!open) return
+        return () => endResize()
+      }, [open, endResize])
+
       const send = async () => {
         const text = draft.trim()
         if (text === '' || target === '' || sending) return
@@ -369,9 +535,24 @@ window.__ModuleLoader__.load({
           : null,
       )
 
+      // `frame` is null until the first resize, so the CSS right/bottom default
+      // placement stays authoritative; afterwards the explicit rect is.
+      const windowStyle =
+        frame === null
+          ? undefined
+          : {
+              left: frame.left,
+              top: frame.top,
+              right: 'auto',
+              bottom: 'auto',
+              width: frame.width,
+              height: frame.height,
+              maxWidth: 'none',
+            }
+
       const windowNode = h(
         'div',
-        { id: windowId, className: 'scs-window', role: 'dialog', 'aria-label': t('title') },
+        { id: windowId, ref: windowRef, className: 'scs-window', role: 'dialog', 'aria-label': t('title'), style: windowStyle },
         h(
           'div',
           { className: 'scs-head' },
@@ -464,6 +645,18 @@ window.__ModuleLoader__.load({
               t(sending ? 'sending' : 'send'),
             ),
           ),
+        ),
+        ...RESIZE_HANDLES.map((edge) =>
+          h('div', {
+            key: `resize-${edge}`,
+            className: `scs-resize scs-resize-${edge}`,
+            'aria-hidden': true,
+            onPointerDown: (event) => beginResize(edge, event),
+            onPointerMove: moveResize,
+            onPointerUp: endResize,
+            onPointerCancel: endResize,
+            onLostPointerCapture: endResize,
+          }),
         ),
       )
 
